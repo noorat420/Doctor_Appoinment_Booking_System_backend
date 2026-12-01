@@ -1,6 +1,6 @@
 # User model
 from extensions import db
-from utils.timeutils import utcnow_naive
+from utils.timeutils import utcnow
 
 class User(db.Model):
     __tablename__ = "users"
@@ -10,4 +10,4 @@ class User(db.Model):
     email = db.Column(db.String(120), unique=True, nullable=False)
     password_hash = db.Column(db.String(255), nullable=False)
     role = db.Column(db.String(20), nullable=False)  # doctor / patient
-    created_at = db.Column(db.DateTime, default=utcnow_naive)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)

@@ -5,33 +5,49 @@ from repositories.user_repository import UserRepository
 from repositories.doctor_repository import DoctorRepository
 from utils.security import hash_password, verify_password
 
+INVALID_CREDENTIALS = "Invalid email or password"
+WRONG_PORTAL = "This account cannot sign in here"
+DEACTIVATED = "This account has been deactivated"
+PORTALS = ("patient", "doctor")
+
+# Hash checked when the email is unknown, so response time doesn't reveal whether it exists.
+_DUMMY_HASH = hash_password("not-a-real-password")
+
 
 class AuthController:
 
     @staticmethod
     def register(name: str, email: str, password: str, role: str, invitation_code: str = None):
-      
+        """Legacy endpoint: still accepts `role` until the doctor signup page (task 6.3) ships."""
         if not all([name, email, password, role]):
             return {"error": "All fields are required"}, 400
 
-        if role not in ["doctor", "patient"]:
+        if role not in PORTALS:
             return {"error": "Invalid role"}, 400
 
-    
         if role == "doctor":
-            if not invitation_code:
-                return {"error": "Invitation code is required"}, 400
+            return AuthController.register_doctor(name, email, password, invitation_code)
 
-            valid_code = current_app.config["DOCTOR_INVITATION_CODE"]
+        return AuthController._create_user(name, email, password, "patient")
 
-            if invitation_code != valid_code:
-                return {"error": "Invitation code is invalid"}, 403
+    @staticmethod
+    def register_doctor(name: str, email: str, password: str, invitation_code: str = None):
+        if not all([name, email, password]):
+            return {"error": "All fields are required"}, 400
 
-    
+        if not invitation_code:
+            return {"error": "Invitation code is required"}, 400
+
+        if invitation_code != current_app.config["DOCTOR_INVITATION_CODE"]:
+            return {"error": "Invitation code is invalid"}, 403
+
+        return AuthController._create_user(name, email, password, "doctor")
+
+    @staticmethod
+    def _create_user(name: str, email: str, password: str, role: str):
         if UserRepository.email_exists(email):
             return {"error": "User already exists with this email"}, 409
 
-        # Create user
         user = UserRepository.create(
             name=name,
             email=email,
@@ -39,7 +55,6 @@ class AuthController:
             role=role
         )
 
-        # Create doctor profile
         if role == "doctor":
             DoctorRepository.create(
                 user_id=user.id,
@@ -50,26 +65,37 @@ class AuthController:
         return {"message": "User registered successfully"}, 201
 
     @staticmethod
-    def login(email: str, password: str):
+    def login(email: str, password: str, portal: str | None = None):
         if not email or not password:
             return {"error": "Email and password are required"}, 400
 
+        # `portal` is optional until task 10.2 (the live frontend doesn't send it yet).
+        if portal is not None and portal not in PORTALS:
+            return {"error": "Invalid portal"}, 400
+
         user = UserRepository.get_by_email(email)
 
-     
         if not user:
-            return {"error": "User does not exist"}, 404
+            verify_password(_DUMMY_HASH, password)
+            return {"error": INVALID_CREDENTIALS}, 401
 
-   
         if not verify_password(user.password_hash, password):
-            return {"error": "Incorrect password"}, 401
+            return {"error": INVALID_CREDENTIALS}, 401
+
+        if portal is not None and user.role != portal:
+            return {"error": WRONG_PORTAL}, 403
+
+        if user.role == "doctor":
+            doctor = DoctorRepository.get_by_user_id(user.id)
+            if doctor is not None and not doctor.is_active:
+                return {"error": DEACTIVATED}, 403
 
         token = create_access_token(
             identity=str(user.id),
             additional_claims={"role": user.role}
         )
 
-        return {"access_token": token}, 200
+        return {"access_token": token, "role": user.role, "name": user.name}, 200
 
     @staticmethod
     def get_current_user(user_id: int):

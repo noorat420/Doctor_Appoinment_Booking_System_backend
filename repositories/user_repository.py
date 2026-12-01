@@ -9,6 +9,17 @@ class UserRepository:
         return db.session.get(User, user_id)
 
     @staticmethod
+    def get_by_id_for_update(user_id: int) -> User | None:
+        # populate_existing: refresh an already-loaded object with the locked row's values.
+        return (
+            db.session.query(User)
+            .filter_by(id=user_id)
+            .with_for_update()
+            .populate_existing()
+            .one_or_none()
+        )
+
+    @staticmethod
     def get_by_email(email: str) -> User | None:
         return User.query.filter_by(email=email).first()
 
@@ -27,13 +38,4 @@ class UserRepository:
     @staticmethod
     def email_exists(email: str) -> bool:
         return User.query.filter_by(email=email).first() is not None
-
-    @staticmethod
-    def delete(user_id: int) -> bool:
-        user = db.session.get(User, user_id)
-        if user:
-            db.session.delete(user)
-            db.session.commit()
-            return True
-        return False
 

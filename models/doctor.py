@@ -1,6 +1,7 @@
 # Doctor model
 from extensions import db
 
+
 class Doctor(db.Model):
     __tablename__ = "doctors"
 
@@ -14,12 +15,9 @@ class Doctor(db.Model):
 
     designation = db.Column(db.String(50))
     specialization = db.Column(db.String(100))
+    # Deleting an account soft-deactivates it; slots and appointment history are never deleted.
+    is_active = db.Column(db.Boolean, nullable=False, default=True, server_default=db.true())
 
     user = db.relationship("User", backref="doctor_profile")
-    availability_slots = db.relationship('AvailabilitySlot', backref='doctor', cascade='all, delete-orphan')
-    appointments = db.relationship(
-        'Appointment',
-        backref='doctor',
-        cascade='all, delete-orphan',
-        lazy=True
-    )
+    availability_slots = db.relationship("AvailabilitySlot", backref="doctor", lazy=True)
+    appointments = db.relationship("Appointment", backref="doctor", lazy=True)
