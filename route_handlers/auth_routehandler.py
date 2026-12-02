@@ -1,14 +1,40 @@
 # Auth Controller - Business logic for authentication
+import hmac
+
 from flask import current_app
 from flask_jwt_extended import create_access_token
 from repositories.user_repository import UserRepository
 from repositories.doctor_repository import DoctorRepository
 from utils.security import hash_password, verify_password
+from utils.validation import ValidationError, parse_email, parse_phone, parse_str
 
 INVALID_CREDENTIALS = "Invalid email or password"
 WRONG_PORTAL = "This account cannot sign in here"
 DEACTIVATED = "This account has been deactivated"
 PORTALS = ("patient", "doctor")
+MAX_PASSWORD_LEN = 128  # also caps hashing work on login
+
+
+def _validated_signup(name, email, password, phone=None, *, with_phone=False):
+    """Same rules as the frontend schemas (schemas/auth.js). Reports every bad field at once.
+    Returns (name, email, password) or, with_phone=True (patients), (name, email, password, phone)."""
+    fields, values = {}, {}
+    parsers = [
+        ("name", lambda: parse_str(name, "name", label="Name", min_len=3, max_len=100)),
+        ("email", lambda: parse_email(email)),
+        ("password", lambda: parse_str(password, "password", label="Password", min_len=6,
+                                       max_len=MAX_PASSWORD_LEN, strip=False)),
+    ]
+    if with_phone:
+        parsers.append(("phone", lambda: parse_phone(phone)))
+    for key, parse in parsers:
+        try:
+            values[key] = parse()
+        except ValidationError as err:
+            fields.update(err.fields)
+    if fields:
+        raise ValidationError("Please fix the highlighted fields", fields)
+    return tuple(values[k] for k, _ in parsers)
 
 # Hash checked when the email is unknown, so response time doesn't reveal whether it exists.
 _DUMMY_HASH = hash_password("not-a-real-password")
@@ -17,34 +43,35 @@ _DUMMY_HASH = hash_password("not-a-real-password")
 class AuthController:
 
     @staticmethod
-    def register(name: str, email: str, password: str, role: str, invitation_code: str = None):
-        """Legacy endpoint: still accepts `role` until the doctor signup page (task 6.3) ships."""
-        if not all([name, email, password, role]):
-            return {"error": "All fields are required"}, 400
-
+    def register(name: str, email: str, password: str, role: str, invitation_code: str = None,
+                 phone: str = None):
+        """Legacy endpoint: still accepts `role` (removed in task 10.2)."""
         if role not in PORTALS:
-            return {"error": "Invalid role"}, 400
+            raise ValidationError("Invalid role", {"role": "Must be 'patient' or 'doctor'"})
 
         if role == "doctor":
             return AuthController.register_doctor(name, email, password, invitation_code)
 
-        return AuthController._create_user(name, email, password, "patient")
+        # Patients: mobile number is required (WhatsApp confirmations / clinic calls).
+        name, email, password, phone = _validated_signup(name, email, password, phone, with_phone=True)
+        return AuthController._create_user(name, email, password, "patient", phone=phone)
 
     @staticmethod
     def register_doctor(name: str, email: str, password: str, invitation_code: str = None):
-        if not all([name, email, password]):
-            return {"error": "All fields are required"}, 400
+        name, email, password = _validated_signup(name, email, password)
 
-        if not invitation_code:
-            return {"error": "Invitation code is required"}, 400
+        if invitation_code is None or (isinstance(invitation_code, str) and not invitation_code.strip()):
+            raise ValidationError("Invitation code is required",
+                                  {"invitation_code": "Invitation code is required"})
 
-        if invitation_code != current_app.config["DOCTOR_INVITATION_CODE"]:
-            return {"error": "Invitation code is invalid"}, 403
+        if not isinstance(invitation_code, str) or not hmac.compare_digest(
+                invitation_code.strip().encode(), current_app.config["DOCTOR_INVITATION_CODE"].encode()):
+            return {"error": "Invitation code is invalid", "fields": {"invitation_code": "Invitation code is invalid"}}, 403
 
         return AuthController._create_user(name, email, password, "doctor")
 
     @staticmethod
-    def _create_user(name: str, email: str, password: str, role: str):
+    def _create_user(name: str, email: str, password: str, role: str, phone: str | None = None):
         if UserRepository.email_exists(email):
             return {"error": "User already exists with this email"}, 409
 
@@ -52,7 +79,8 @@ class AuthController:
             name=name,
             email=email,
             password_hash=hash_password(password),
-            role=role
+            role=role,
+            phone=phone,
         )
 
         if role == "doctor":
@@ -66,14 +94,23 @@ class AuthController:
 
     @staticmethod
     def login(email: str, password: str, portal: str | None = None):
-        if not email or not password:
-            return {"error": "Email and password are required"}, 400
+        missing = {}
+        if not isinstance(email, str) or not email.strip():
+            missing["email"] = "Email is required"
+        if not isinstance(password, str) or not password:
+            missing["password"] = "Password is required"
+        if missing:
+            raise ValidationError("Email and password are required", missing)
 
         # `portal` is optional until task 10.2 (the live frontend doesn't send it yet).
         if portal is not None and portal not in PORTALS:
-            return {"error": "Invalid portal"}, 400
+            raise ValidationError("Invalid portal", {"portal": "Must be 'patient' or 'doctor'"})
 
-        user = UserRepository.get_by_email(email)
+        if len(password) > MAX_PASSWORD_LEN:
+            # Can't belong to any account (signup caps it); don't spend hashing time on it.
+            return {"error": INVALID_CREDENTIALS}, 401
+
+        user = UserRepository.get_by_email(email.strip())
 
         if not user:
             verify_password(_DUMMY_HASH, password)
@@ -109,4 +146,15 @@ class AuthController:
             "name": user.name,
             "email": user.email,
             "role": user.role,
+            "phone": user.phone,
         }, 200
+
+    @staticmethod
+    def update_phone(user_id: int, phone):
+        """Patient sets/changes their mobile (WhatsApp) number."""
+        phone = parse_phone(phone)
+        user = UserRepository.get_by_id(user_id)
+        if not user:
+            return {"error": "User not found"}, 404
+        UserRepository.update_phone(user, phone)
+        return {"message": "Mobile number updated", "phone": phone}, 200

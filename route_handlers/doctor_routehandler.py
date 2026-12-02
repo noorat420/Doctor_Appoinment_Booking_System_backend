@@ -5,8 +5,10 @@ from repositories.appointment_repository import AppointmentRepository
 from repositories.availability_repository import AvailabilityRepository
 from repositories.doctor_repository import DoctorRepository
 from repositories.user_repository import UserRepository
-from services.email_service import send_appointment_cancellation
+from services.whatsapp_service import notify_patient
+from utils.catalog import DESIGNATIONS, SPECIALIZATIONS
 from utils.timeutils import clinic_today, is_slot_in_future
+from utils.validation import ValidationError, parse_choice
 
 
 class DoctorController:
@@ -32,6 +34,19 @@ class DoctorController:
 
     @staticmethod
     def update_profile(user_id: int, designation: str = None, specialization: str = None):
+        fields = {}
+        for field, value, choices, label in (
+            ("designation", designation, DESIGNATIONS, "designation"),
+            ("specialization", specialization, SPECIALIZATIONS, "specialization"),
+        ):
+            try:
+                parse_choice(value, field, choices, label=label)
+            except ValidationError as err:
+                fields.update(err.fields)
+        if fields:
+            raise ValidationError("Please fix the highlighted fields", fields)
+        designation, specialization = designation.strip(), specialization.strip()
+
         doctor = DoctorRepository.create_or_update(
             user_id=user_id,
             designation=designation,
@@ -47,7 +62,7 @@ class DoctorController:
     def delete_account(user_id: int):
         """Soft-deactivate: hide the doctor, block future slots, cancel future bookings.
         The user row, past slots and all appointment history are kept."""
-        notifications = []
+        cancelled_ids = []
         try:
             # Lock order: doctor -> slots -> appointments (same as SlotController).
             doctor = DoctorRepository.get_by_user_id_for_update(user_id)
@@ -66,38 +81,24 @@ class DoctorController:
 
             for appt in active_appts:
                 AppointmentRepository.cancel(appt, cancelled_by="doctor")
-                notifications.append({
-                    "to_email": appt.patient.email,
-                    "recipient_name": appt.patient.name,
-                    "date": appt.slot.date.isoformat(),
-                    "start_time": appt.slot.start_time.strftime("%H:%M"),
-                    "end_time": appt.slot.end_time.strftime("%H:%M"),
-                })
+                cancelled_ids.append(appt.id)
 
             for slot in future_slots:
                 if slot.status != "blocked":
                     AvailabilityRepository.mark_as_blocked(slot)
 
             DoctorRepository.deactivate(doctor)
-            doctor_name, specialization = doctor.user.name, doctor.specialization
             AppointmentRepository.commit()
         except Exception:
             AppointmentRepository.rollback()
             current_app.logger.exception("Doctor deactivation failed for user %s", user_id)
             return {"error": "Failed to delete account, please try again"}, 500
 
-        for n in notifications:
-            try:
-                send_appointment_cancellation(
-                    doctor_name=doctor_name,
-                    doctor_specialization=specialization,
-                    cancelled_by="Doctor",
-                    **n,
-                )
-            except Exception:
-                current_app.logger.exception("Cancellation email failed")
+        # Tell each affected patient on WhatsApp (never blocks; failures are flagged per appointment).
+        for appt_id in cancelled_ids:
+            notify_patient(appt_id, "cancellation")
 
         return {
             "message": "Account deleted successfully",
-            "cancelled_appointments": len(notifications),
+            "cancelled_appointments": len(cancelled_ids),
         }, 200

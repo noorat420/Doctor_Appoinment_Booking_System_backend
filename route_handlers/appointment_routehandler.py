@@ -9,16 +9,25 @@ from repositories.user_repository import UserRepository
 from repositories.doctor_repository import DoctorRepository
 from repositories.availability_repository import AvailabilityRepository
 from repositories.appointment_repository import AppointmentRepository
-from services.email_service import (
-    send_appointment_confirmation,
-    send_appointment_cancellation
-)
+from services.whatsapp_service import PROBLEM_STATUSES, notify_patient
 from utils.timeutils import is_slot_in_future
 from utils.validation import parse_int
 
 
 def _fmt(t) -> str:
     return t.strftime("%H:%M")
+
+
+def _whatsapp_summary(appt) -> dict | None:
+    """What the doctor portal needs to flag "patient wasn't messaged — call them"."""
+    if appt.whatsapp_status is None:
+        return None  # booked before WhatsApp notifications existed
+    return {
+        "kind": appt.whatsapp_kind,
+        "status": appt.whatsapp_status,
+        "error_code": appt.whatsapp_error,
+        "needs_call": appt.whatsapp_status in PROBLEM_STATUSES,
+    }
 
 
 class AppointmentController:
@@ -71,23 +80,14 @@ class AppointmentController:
             current_app.logger.exception("Booking failed for slot %s", slot_id)
             return {"error": "Booking failed, please try again"}, 500
 
-        # Email only after a successful commit; failures never affect the booking.
-        try:
-            doctor = DoctorRepository.get_by_id(slot.doctor_id)
-            send_appointment_confirmation(
-                to_email=patient.email,
-                doctor_name=doctor.user.name,
-                doctor_specialization=doctor.specialization,
-                date=slot.date.isoformat(),
-                start_time=_fmt(slot.start_time),
-                end_time=_fmt(slot.end_time)
-            )
-        except Exception:
-            current_app.logger.exception("Confirmation email failed for appointment %s", appointment.id)
+        # WhatsApp only after a successful commit; never affects the booking.
+        whatsapp_status = notify_patient(appointment.id, "confirmation")
 
         return {
             "message": "Appointment booked successfully",
-            "appointment_id": appointment.id
+            "appointment_id": appointment.id,
+            # Lets the patient UI say "sent to your WhatsApp" vs "the clinic will call you".
+            "whatsapp_status": whatsapp_status,
         }, 201
 
     @staticmethod
@@ -97,7 +97,9 @@ class AppointmentController:
         data = [
             {
                 "appointment_id": appt.id,
+                "doctor_id": appt.doctor_id,
                 "doctor_name": appt.doctor.user.name,
+                "specialization": appt.doctor.specialization,
                 "date": appt.slot.date.isoformat(),
                 "start_time": _fmt(appt.slot.start_time),
                 "end_time": _fmt(appt.slot.end_time),
@@ -121,10 +123,13 @@ class AppointmentController:
             {
                 "appointment_id": appt.id,
                 "patient_name": appt.patient.name,
+                "patient_phone": appt.patient.phone,
                 "date": appt.slot.date.isoformat(),
                 "start_time": _fmt(appt.slot.start_time),
                 "end_time": _fmt(appt.slot.end_time),
-                "status": appt.status
+                "status": appt.status,
+                "cancelled_by": appt.cancelled_by,
+                "whatsapp": _whatsapp_summary(appt),
             }
             for appt in appointments
         ]
@@ -166,20 +171,7 @@ class AppointmentController:
             current_app.logger.exception("Cancel failed for appointment %s", appointment_id)
             return {"error": "Cancellation failed, please try again"}, 500
 
-        try:
-            patient = UserRepository.get_by_id(appointment.patient_id)
-            doctor = DoctorRepository.get_by_id(appointment.doctor_id)
-            details = dict(
-                doctor_name=doctor.user.name,
-                doctor_specialization=doctor.specialization,
-                date=slot.date.isoformat(),
-                start_time=_fmt(slot.start_time),
-                end_time=_fmt(slot.end_time),
-                cancelled_by="Doctor" if role == "doctor" else "Patient",
-            )
-            for email, name in ((patient.email, patient.name), (doctor.user.email, doctor.user.name)):
-                send_appointment_cancellation(to_email=email, recipient_name=name, **details)
-        except Exception:
-            current_app.logger.exception("Cancellation email failed for appointment %s", appointment_id)
+        # Patient only (doctors see cancellations in the portal). Never blocks the cancel.
+        notify_patient(appointment_id, "cancellation")
 
         return {"message": "Appointment cancelled successfully"}, 200

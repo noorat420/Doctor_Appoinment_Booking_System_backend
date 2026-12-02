@@ -8,10 +8,13 @@ from route_handlers.availability_routehandler import AvailabilityController
 from route_handlers.slot_routehandler import SlotController
 
 from utils.decorators import roles_required, current_user_id, current_role
+from utils.ratelimit import config_limit, failed_response, user_or_ip
 from utils.validation import get_json_body
+from services.whatsapp_service import apply_status_callback, valid_twilio_signature
 
 
-def register_routes(app):
+def register_routes(app, limiter):
+    """`limiter` = this app's Flask-Limiter instance (see extensions.create_limiter)."""
 
     # ---------------- HEALTH ----------------
     @app.route("/health", methods=["GET"])
@@ -20,6 +23,7 @@ def register_routes(app):
 
     # ---------------- AUTH (public) ----------------
     @app.route("/auth/register", methods=["POST"])
+    @limiter.limit(config_limit("RATELIMIT_REGISTER"))
     def register():
         data = get_json_body()
         return AuthController.register(
@@ -27,10 +31,12 @@ def register_routes(app):
             email=data.get("email"),
             password=data.get("password"),
             role=data.get("role"),
-            invitation_code=data.get("invitation_code")
+            invitation_code=data.get("invitation_code"),
+            phone=data.get("phone"),
         )
 
     @app.route("/auth/register/doctor", methods=["POST"])
+    @limiter.limit(config_limit("RATELIMIT_REGISTER"))  # also throttles invitation-code guessing
     def register_doctor():
         data = get_json_body()
         return AuthController.register_doctor(
@@ -41,6 +47,7 @@ def register_routes(app):
         )
 
     @app.route("/auth/login", methods=["POST"])
+    @limiter.limit(config_limit("RATELIMIT_LOGIN"), deduct_when=failed_response)
     def login():
         data = get_json_body()
         return AuthController.login(
@@ -68,7 +75,7 @@ def register_routes(app):
     @app.route("/doctor/profile", methods=["POST"])
     @roles_required("doctor")
     def update_doctor_profile():
-        data = request.get_json()
+        data = get_json_body()
         return DoctorController.update_profile(
             user_id=current_user_id(),
             designation=data.get("designation"),
@@ -86,6 +93,11 @@ def register_routes(app):
     def patient_dashboard():
         return PatientController.get_dashboard()
 
+    @app.route("/patient/profile/phone", methods=["PUT"])
+    @roles_required("patient")
+    def update_patient_phone():
+        return AuthController.update_phone(current_user_id(), get_json_body().get("phone"))
+
     @app.route("/patient/doctors", methods=["GET"])
     @roles_required("patient")
     def list_doctors():
@@ -97,6 +109,11 @@ def register_routes(app):
             specialization=request.args.get("specialization"),
             q=request.args.get("q"),
         )
+
+    @app.route("/patient/doctors/<int:doctor_id>", methods=["GET"])
+    @roles_required("patient")
+    def get_doctor(doctor_id):
+        return PatientController.get_doctor(doctor_id)
 
     @app.route("/patient/doctors/<int:doctor_id>/availability", methods=["GET"])
     @roles_required("patient")
@@ -111,7 +128,7 @@ def register_routes(app):
     @app.route("/doctor/availability", methods=["POST"])
     @roles_required("doctor")
     def create_availability():
-        data = request.get_json()
+        data = get_json_body()
         return AvailabilityController.create_slot(
             user_id=current_user_id(),
             date_str=data.get("date"),
@@ -147,6 +164,7 @@ def register_routes(app):
 
     # ---------------- APPOINTMENTS ----------------
     @app.route("/appointments", methods=["POST"])
+    @limiter.limit(config_limit("RATELIMIT_BOOKING"), key_func=user_or_ip)
     @roles_required("patient")
     def book_appointment():
         data = get_json_body()
@@ -173,3 +191,17 @@ def register_routes(app):
             user_id=current_user_id(),
             role=current_role()
         )
+
+    # ---------------- WEBHOOKS (public, signature-checked) ----------------
+    @app.route("/webhooks/twilio/status", methods=["POST"])
+    def twilio_status_callback():
+        """Twilio delivery reports for patient WhatsApp messages (incl. 63003 'not a
+        WhatsApp user'). Rejected unless signed with our Twilio auth token."""
+        # Validate against the exact URL we gave Twilio (proxies can change scheme/host).
+        url = app.config.get("TWILIO_STATUS_CALLBACK_URL") or request.url
+        if not valid_twilio_signature(url, request.form.items(multi=True),
+                                      request.headers.get("X-Twilio-Signature")):
+            return {"error": "Invalid signature"}, 403
+        apply_status_callback(request.form.get("MessageSid"), request.form.get("MessageStatus"),
+                              request.form.get("ErrorCode"))
+        return "", 204

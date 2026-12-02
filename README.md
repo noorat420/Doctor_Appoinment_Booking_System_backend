@@ -8,7 +8,7 @@ A Flask-based REST API for managing doctor appointments, built with clean archit
 - **Doctor Management**: Profile management with designation & specialization
 - **Availability**: Doctors can create availability slots
 - **Appointments**: Patients can book, view, and cancel appointments
-- **Email Notifications**: Confirmation & cancellation emails via Resend
+- **WhatsApp Notifications**: Booking confirmation & cancellation sent to the patient on WhatsApp (Twilio). Patients who can't be reached are listed for the clinic to call.
 
 ## Tech Stack
 
@@ -16,7 +16,7 @@ A Flask-based REST API for managing doctor appointments, built with clean archit
 - **Database**: PostgreSQL (Neon) / SQLite (development)
 - **ORM**: SQLAlchemy + Flask-Migrate
 - **Auth**: Flask-JWT-Extended
-- **Email**: Resend
+- **Notifications**: WhatsApp via Twilio
 - **Server**: Gunicorn (production)
 
 ## API Endpoints
@@ -89,8 +89,10 @@ A Flask-based REST API for managing doctor appointments, built with clean archit
    SECRET_KEY=your-secret-key
    JWT_SECRET_KEY=your-jwt-secret
    DATABASE_URL=postgresql://user:pass@host/dbname
-   RESEND_API_KEY=your-resend-api-key
-   FROM_EMAIL=noreply@yourdomain.com
+   # WhatsApp (optional locally; unset = messages are only logged)
+   TWILIO_ACCOUNT_SID=ACxxxxxxxx
+   TWILIO_AUTH_TOKEN=your-twilio-auth-token
+   TWILIO_WHATSAPP_FROM=+14155238886
    DOCTOR_INVITATION_CODE=your-doctor-code
    ```
 
@@ -115,8 +117,12 @@ A Flask-based REST API for managing doctor appointments, built with clean archit
 | `SECRET_KEY` | Flask secret key | `dev-secret` |
 | `JWT_SECRET_KEY` | JWT signing key | `jwt-dev-secret` |
 | `DATABASE_URL` | Database connection URL | `sqlite:///local.db` |
-| `RESEND_API_KEY` | Resend API key for emails | - |
-| `FROM_EMAIL` | Sender email address | - |
+| `TWILIO_ACCOUNT_SID` | Twilio account SID (WhatsApp disabled if unset) | - |
+| `TWILIO_AUTH_TOKEN` | Twilio auth token (also verifies status webhooks) | - |
+| `TWILIO_WHATSAPP_FROM` | WhatsApp sender number, e.g. `+14155238886` (sandbox) | - |
+| `TWILIO_CONFIRMATION_CONTENT_SID` | Approved template for confirmations (`HX…`). Variables: `{{1}}` patient, `{{2}}` doctor, `{{3}}` date, `{{4}}` time. Unset = plain text (sandbox only) | - |
+| `TWILIO_CANCELLATION_CONTENT_SID` | Approved template for cancellations (same variables) | - |
+| `TWILIO_STATUS_CALLBACK_URL` | Public URL of `POST /webhooks/twilio/status` for delivery reports ("not on WhatsApp" → call list) | - |
 | `DOCTOR_INVITATION_CODE` | Code for doctor registration | `DOC2024SECRET` |
 
 ## API Usage Examples

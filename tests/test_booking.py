@@ -152,17 +152,20 @@ def test_double_booking_check_ignores_cancelled(client, patient, make_doctor, sl
     assert book(client, h, b.id).status_code == 201
 
 
-def test_email_failure_does_not_block_booking(client, patient, make_doctor, slot, monkeypatch):
-    import route_handlers.appointment_routehandler as ctrl
+def test_whatsapp_failure_does_not_block_booking(client, patient, make_doctor, slot, monkeypatch):
+    import services.whatsapp_service as wa
 
-    def boom(**kw):
-        raise RuntimeError("resend down")
-    monkeypatch.setattr(ctrl, "send_appointment_confirmation", boom)
+    def boom(*a, **kw):
+        raise RuntimeError("twilio down")
+    monkeypatch.setattr(wa, "_post", boom)
 
     _, doctor = make_doctor()
     s = slot(doctor)
-    assert book(client, patient()[1], s.id).status_code == 201
-    assert Appointment.query.filter_by(slot_id=s.id, status="booked").count() == 1
+    res = book(client, patient()[1], s.id)
+    assert res.status_code == 201
+    assert res.get_json()["whatsapp_status"] == "error"
+    appt = Appointment.query.filter_by(slot_id=s.id, status="booked").one()
+    assert appt.whatsapp_status == "error"
 
 
 def test_unexpected_error_is_generic_500_and_rolled_back(client, patient, make_doctor, slot, monkeypatch):
@@ -183,12 +186,12 @@ def test_unexpected_error_is_generic_500_and_rolled_back(client, patient, make_d
 
 # ======================= 3.2 cancel =======================
 
-def test_cancel_future_reopens_slot(client, patient, make_doctor, slot, sent_emails):
+def test_cancel_future_reopens_slot(client, patient, make_doctor, slot, sent_whatsapp):
     doc_user, doctor = make_doctor(email="doc@example.com")
     s = slot(doctor)
-    _, h = patient(email="pat@example.com")
+    _, h = patient(email="pat@example.com", phone="+919800000001")
     appt_id = book(client, h, s.id).get_json()["appointment_id"]
-    sent_emails.clear()
+    sent_whatsapp.clear()
 
     assert client.post(f"/appointments/{appt_id}/cancel", headers=h).status_code == 200
     db.session.expire_all()
@@ -197,7 +200,10 @@ def test_cancel_future_reopens_slot(client, patient, make_doctor, slot, sent_ema
     assert appt.cancelled_at is not None
     slot_row = db.session.get(AvailabilitySlot, s.id)
     assert (slot_row.status, slot_row.is_booked) == ("available", False)
-    assert sorted(e["to"] for e in sent_emails) == ["doc@example.com", "pat@example.com"]
+    # Patient only — doctors are never messaged.
+    assert [m["To"] for m in sent_whatsapp] == ["whatsapp:+919800000001"]
+    assert "cancelled" in sent_whatsapp[0]["Body"]
+    assert appt.whatsapp_kind == "cancellation"
 
 
 def test_cancel_past_appointment_keeps_slot_booked(client, patient, make_doctor, slot):
@@ -237,12 +243,12 @@ def test_cancel_ownership(client, patient, make_doctor, slot, auth_header):
     assert db.session.get(Appointment, appt_id).status == "booked"
 
 
-def test_cancel_email_failure_does_not_block(client, patient, make_doctor, slot, monkeypatch):
-    import route_handlers.appointment_routehandler as ctrl
+def test_cancel_whatsapp_failure_does_not_block(client, patient, make_doctor, slot, monkeypatch):
+    import services.whatsapp_service as wa
 
-    def boom(**kw):
-        raise RuntimeError("resend down")
-    monkeypatch.setattr(ctrl, "send_appointment_cancellation", boom)
+    def boom(*a, **kw):
+        raise RuntimeError("twilio down")
+    monkeypatch.setattr(wa, "_post", boom)
 
     _, doctor = make_doctor()
     s = slot(doctor)
@@ -336,6 +342,35 @@ def test_doctor_filters(client, patient, make_doctor):
     assert ids(_doctors(client, h, q="card", specialization="neurology")) == [neuro.id]
     assert ids(_doctors(client, h, q="%")) == []      # wildcards are literal
     assert ids(_doctors(client, h, q="   ")) == [cardio.id, cardio2.id, neuro.id]
+
+
+def test_get_single_doctor(client, patient, make_doctor):
+    _, doc = make_doctor(name="Asha Rao", specialization="Cardiology")
+    _, h = patient()
+    res = client.get(f"/patient/doctors/{doc.id}", headers=h)
+    assert res.status_code == 200
+    assert res.get_json()["data"] == {
+        "id": doc.id, "name": "Asha Rao", "designation": doc.designation, "specialization": "Cardiology",
+    }
+    assert client.get("/patient/doctors/9999", headers=h).status_code == 404
+
+
+def test_get_single_doctor_hides_inactive(client, patient, make_doctor):
+    _, doc = make_doctor()
+    doc.is_active = False
+    db.session.commit()
+    _, h = patient()
+    assert client.get(f"/patient/doctors/{doc.id}", headers=h).status_code == 404
+
+
+def test_my_appointments_include_doctor_id_and_specialization(client, patient, make_doctor, slot):
+    _, doc = make_doctor(specialization="Neurology")
+    _, h = patient()
+    s = slot(doc)
+    assert book(client, h, s.id).status_code == 201
+    [appt] = client.get("/appointments/my", headers=h).get_json()["data"]
+    assert appt["doctor_id"] == doc.id
+    assert appt["specialization"] == "Neurology"
 
 
 def test_doctor_list_pagination_bounds(client, patient, make_doctor):

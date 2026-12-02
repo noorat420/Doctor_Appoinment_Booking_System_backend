@@ -24,12 +24,13 @@ class UserRepository:
         return User.query.filter_by(email=email).first()
 
     @staticmethod
-    def create(name: str, email: str, password_hash: str, role: str) -> User:
+    def create(name: str, email: str, password_hash: str, role: str, phone: str | None = None) -> User:
         user = User(
             name=name,
             email=email,
             password_hash=password_hash,
-            role=role
+            role=role,
+            phone=phone,
         )
         db.session.add(user)
         db.session.commit()
@@ -39,3 +40,8 @@ class UserRepository:
     def email_exists(email: str) -> bool:
         return User.query.filter_by(email=email).first() is not None
 
+    @staticmethod
+    def update_phone(user: User, phone: str) -> User:
+        user.phone = phone
+        db.session.commit()
+        return user
