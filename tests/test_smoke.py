@@ -10,7 +10,7 @@ def test_health(client):
 def test_register_patient(client):
     res = client.post("/auth/register", json={
         "name": "Alice", "email": "alice@example.com",
-        "password": TEST_PASSWORD, "role": "patient",
+        "password": TEST_PASSWORD, "role": "patient", "phone": "9876543210",
     })
     assert res.status_code == 201
 
@@ -19,7 +19,7 @@ def test_register_duplicate_email_conflicts(client, make_patient):
     make_patient(email="dup@example.com")
     res = client.post("/auth/register", json={
         "name": "Dup", "email": "dup@example.com",
-        "password": TEST_PASSWORD, "role": "patient",
+        "password": TEST_PASSWORD, "role": "patient", "phone": "9876543210",
     })
     assert res.status_code == 409
 

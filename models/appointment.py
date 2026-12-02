@@ -25,5 +25,15 @@ class Appointment(db.Model):
     cancelled_at = db.Column(db.DateTime(timezone=True), nullable=True)
     cancelled_by = db.Column(db.String(16), nullable=True)  # 'patient' | 'doctor'
 
+    # Last WhatsApp message to the patient about this appointment (services/whatsapp_service.py).
+    #   kind:   'confirmation' | 'cancellation'
+    #   status: queued | sent | delivered | read            -> on its way / received
+    #           failed | no_number | error | not_configured -> patient NOT messaged: clinic should call
+    #   NULL status = booked before WhatsApp notifications existed.
+    whatsapp_kind = db.Column(db.String(16), nullable=True)
+    whatsapp_status = db.Column(db.String(16), nullable=True)
+    whatsapp_sid = db.Column(db.String(64), nullable=True, index=True)  # Twilio Message SID
+    whatsapp_error = db.Column(db.String(16), nullable=True)            # Twilio error code
+
     patient = db.relationship("User")
     slot = db.relationship("AvailabilitySlot", back_populates="appointments")

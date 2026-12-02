@@ -1,10 +1,25 @@
 from flask_jwt_extended import JWTManager
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from flask_sqlalchemy import SQLAlchemy
 from flask_migrate import Migrate
 
 db = SQLAlchemy()
 migrate = Migrate()
 jwt = JWTManager()
+
+
+def create_limiter(app) -> Limiter:
+    """One Limiter per app (a shared module-level one would stack duplicate limits on the
+    same endpoints every time create_app() runs, e.g. across tests).
+    No default limits: only routes decorated with @limiter.limit are limited.
+    Storage / on-off / headers come from RATELIMIT_* config keys."""
+    limiter = Limiter(key_func=get_remote_address, default_limits=[])
+    limiter.init_app(app)
+    # Flask-Limiter only keeps a weak reference to itself on the app; hold a strong one.
+    app.extensions["rate_limiter"] = limiter
+    return limiter
+
 
 def init_extensions(app):
     db.init_app(app)

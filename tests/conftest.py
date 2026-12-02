@@ -1,7 +1,6 @@
 import itertools
 
 import pytest
-import resend
 from flask_jwt_extended import create_access_token
 
 from extensions import db
@@ -15,6 +14,13 @@ TEST_INVITE_CODE = "TEST-INVITE"
 
 _counter = itertools.count(1)
 
+TWILIO_TEST_CONFIG = {
+    "TWILIO_ACCOUNT_SID": "ACtest",
+    "TWILIO_AUTH_TOKEN": "test-auth-token",
+    "TWILIO_WHATSAPP_FROM": "+14155238886",
+    "TWILIO_STATUS_CALLBACK_URL": "https://api.example.com/webhooks/twilio/status",
+}
+
 
 @pytest.fixture
 def app():
@@ -24,8 +30,8 @@ def app():
         "JWT_SECRET_KEY": "test-jwt-secret-key-that-is-at-least-32-bytes",
         "SECRET_KEY": "test-secret",
         "DOCTOR_INVITATION_CODE": TEST_INVITE_CODE,
-        "RESEND_API_KEY": "test",
-        "FROM_EMAIL": "test@example.com",
+        **TWILIO_TEST_CONFIG,
+        "RATELIMIT_ENABLED": False,  # tests/test_validation.py turns it on where it's tested
     })
     with app.app_context():
         db.create_all()
@@ -39,19 +45,40 @@ def client(app):
     return app.test_client()
 
 
+class _FakeTwilioResponse:
+    def __init__(self, status_code, body):
+        self.status_code, self._body = status_code, body
+
+    def json(self):
+        return self._body
+
+
 @pytest.fixture(autouse=True)
-def sent_emails(monkeypatch):
-    """Never hit Resend in tests; record outgoing emails instead."""
-    outbox = []
-    monkeypatch.setattr(resend.Emails, "send", lambda params: outbox.append(params) or {"id": "test"})
+def sent_whatsapp(monkeypatch):
+    """Never hit Twilio in tests; record outgoing WhatsApp messages (the form data posted
+    to Twilio) instead. Set `sent_whatsapp.reply = (status_code, body)` to simulate errors."""
+    import services.whatsapp_service as wa
+
+    class Outbox(list):
+        reply = None
+
+    outbox = Outbox()
+
+    def fake_post(url, data, auth):
+        outbox.append(data)
+        if outbox.reply:
+            return _FakeTwilioResponse(*outbox.reply)
+        return _FakeTwilioResponse(201, {"sid": f"SM{len(outbox):032d}", "status": "queued"})
+
+    monkeypatch.setattr(wa, "_post", fake_post)
     return outbox
 
 
 @pytest.fixture
 def make_patient(app):
-    def _make(name="Test Patient", email=None, password=TEST_PASSWORD):
+    def _make(name="Test Patient", email=None, password=TEST_PASSWORD, phone="+919876543210"):
         email = email or f"patient{next(_counter)}@example.com"
-        return UserRepository.create(name=name, email=email,
+        return UserRepository.create(name=name, email=email, phone=phone,
                                      password_hash=hash_password(password), role="patient")
     return _make
 

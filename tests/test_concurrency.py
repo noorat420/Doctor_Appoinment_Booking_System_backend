@@ -13,7 +13,6 @@ from collections import Counter
 from datetime import time, timedelta
 
 import pytest
-import resend
 import sqlalchemy as sa
 from flask_jwt_extended import create_access_token
 
@@ -34,14 +33,11 @@ THREADS = 20
 
 @pytest.fixture
 def pg_app(monkeypatch):
-    monkeypatch.setattr(resend.Emails, "send", lambda params: {"id": "test"})
     app = create_app({
         "TESTING": True,
         "SQLALCHEMY_DATABASE_URI": PG_URL,
         "SQLALCHEMY_ENGINE_OPTIONS": {"pool_size": THREADS + 5, "max_overflow": 0},
         "JWT_SECRET_KEY": "test-jwt-secret-key-that-is-at-least-32-bytes",
-        "RESEND_API_KEY": "test",
-        "FROM_EMAIL": "test@example.com",
     })
     with app.app_context():
         with db.engine.begin() as conn:

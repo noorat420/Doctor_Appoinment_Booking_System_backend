@@ -123,9 +123,9 @@ def test_db_index_rejects_second_active_booking_even_if_slot_says_available(
 # ---------------- 2.3 doctor soft-deactivate ----------------
 
 def test_delete_account_soft_deactivates(client, app, make_patient, make_doctor, make_slot,
-                                         auth_header, sent_emails):
+                                         auth_header, sent_whatsapp):
     doc_user, doctor = make_doctor(email="leaving@example.com")
-    patient = make_patient(email="pat@example.com")
+    patient = make_patient(email="pat@example.com", phone="+919800000002")
     p_headers = auth_header(patient)
 
     past = make_slot(doctor, days_ahead=-3)
@@ -137,7 +137,7 @@ def test_delete_account_soft_deactivates(client, app, make_patient, make_doctor,
     future_free = make_slot(doctor, start=time(9))
     future_booked = make_slot(doctor, start=time(10), end=time(10, 30))
     appt_id = _book(client, p_headers, future_booked.id).get_json()["appointment_id"]
-    sent_emails.clear()
+    sent_whatsapp.clear()
 
     res = client.delete("/doctor/account", headers=auth_header(doc_user))
     assert res.status_code == 200
@@ -152,7 +152,8 @@ def test_delete_account_soft_deactivates(client, app, make_patient, make_doctor,
     cancelled = db.session.get(Appointment, appt_id)
     assert (cancelled.status, cancelled.cancelled_by) == ("cancelled", "doctor")
     assert db.session.get(Appointment, past_appt.id).status == "booked"
-    assert [e["to"] for e in sent_emails] == ["pat@example.com"]
+    assert [m["To"] for m in sent_whatsapp] == ["whatsapp:+919800000002"]  # patient only
+    assert cancelled.whatsapp_kind == "cancellation"
 
     # patient still sees their history with the doctor's name
     mine = client.get("/appointments/my", headers=p_headers).get_json()["data"]

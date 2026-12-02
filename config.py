@@ -34,15 +34,40 @@ class Config:
     # Neon closes idle connections; check before use and recycle periodically.
     SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True, "pool_recycle": 300}
 
-    # Resend
-    RESEND_API_KEY = os.getenv("RESEND_API_KEY")
-    FROM_EMAIL = os.getenv("FROM_EMAIL")
+    # WhatsApp patient notifications via Twilio (services/whatsapp_service.py).
+    # Unset ACCOUNT_SID/AUTH_TOKEN/WHATSAPP_FROM = disabled: messages are only logged and
+    # appointments are marked 'not_configured' (shown as "call patient" to the doctor).
+    TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
+    TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
+    TWILIO_WHATSAPP_FROM = os.getenv("TWILIO_WHATSAPP_FROM")  # e.g. +14155238886 (sandbox)
+    # Approved WhatsApp templates (Twilio Content SIDs, HX…). Required outside the sandbox:
+    # WhatsApp only allows business-initiated messages that use an approved template.
+    # Unset = send a plain-text body (works in the Twilio sandbox).
+    TWILIO_CONFIRMATION_CONTENT_SID = os.getenv("TWILIO_CONFIRMATION_CONTENT_SID")
+    TWILIO_CANCELLATION_CONTENT_SID = os.getenv("TWILIO_CANCELLATION_CONTENT_SID")
+    # Public URL of POST /webhooks/twilio/status, e.g. https://api.example.com/webhooks/twilio/status.
+    # Twilio reports delivery results (incl. "not a WhatsApp user") here. Unset = no delivery
+    # tracking: status stays 'queued' after Twilio accepts the message.
+    TWILIO_STATUS_CALLBACK_URL = os.getenv("TWILIO_STATUS_CALLBACK_URL")
 
     # Doctor registration
     DOCTOR_INVITATION_CODE = os.getenv("DOCTOR_INVITATION_CODE", DEV_DOCTOR_INVITATION_CODE)
 
     # Slot dates/times are clinic-local wall time in this zone.
     CLINIC_TIMEZONE = os.getenv("CLINIC_TIMEZONE", "Asia/Kolkata")
+
+    # Rate limiting (Flask-Limiter). Memory storage is per process — fine for a single
+    # Render instance; use e.g. redis://… here if the API is ever scaled out.
+    RATELIMIT_ENABLED = os.getenv("RATELIMIT_ENABLED", "true").lower() != "false"
+    RATELIMIT_STORAGE_URI = os.getenv("RATELIMIT_STORAGE_URI", "memory://")
+    RATELIMIT_HEADERS_ENABLED = True  # X-RateLimit-* and Retry-After
+    RATELIMIT_LOGIN = os.getenv("RATELIMIT_LOGIN", "10 per minute;30 per hour")  # failed attempts only
+    RATELIMIT_REGISTER = os.getenv("RATELIMIT_REGISTER", "10 per hour")
+    RATELIMIT_BOOKING = os.getenv("RATELIMIT_BOOKING", "20 per minute")
+
+    # Reverse proxies in front of the app (Render's load balancer = 1). Needed so rate
+    # limits see the real client IP from X-Forwarded-For instead of the proxy's.
+    TRUSTED_PROXY_HOPS = int(os.getenv("TRUSTED_PROXY_HOPS", "1" if is_production() else "0"))
 
 
 def validate_config(app) -> None:
