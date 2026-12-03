@@ -43,6 +43,8 @@ class Config:
     # Unset = send a plain-text body (works in the Twilio sandbox).
     TWILIO_CONFIRMATION_CONTENT_SID = os.getenv("TWILIO_CONFIRMATION_CONTENT_SID")
     TWILIO_CANCELLATION_CONTENT_SID = os.getenv("TWILIO_CANCELLATION_CONTENT_SID")
+    # Password-reset code template ({{1}} = 6-digit code), e.g. an "Authentication" template.
+    TWILIO_PASSWORD_RESET_CONTENT_SID = os.getenv("TWILIO_PASSWORD_RESET_CONTENT_SID")
     # Public URL of POST /webhooks/twilio/status, e.g. https://api.example.com/webhooks/twilio/status.
     # Twilio reports delivery results (incl. "not a WhatsApp user") here. Unset = no delivery
     # tracking: status stays 'queued' after Twilio accepts the message.
@@ -59,6 +61,9 @@ class Config:
     RATELIMIT_LOGIN = os.getenv("RATELIMIT_LOGIN", "10 per minute;30 per hour")  # failed attempts only
     RATELIMIT_REGISTER = os.getenv("RATELIMIT_REGISTER", "10 per hour")
     RATELIMIT_BOOKING = os.getenv("RATELIMIT_BOOKING", "20 per minute")
+    # Forgot-password: code requests and code checks, per client IP.
+    RATELIMIT_PASSWORD_FORGOT = os.getenv("RATELIMIT_PASSWORD_FORGOT", "5 per 15 minutes;20 per day")
+    RATELIMIT_PASSWORD_RESET = os.getenv("RATELIMIT_PASSWORD_RESET", "10 per 15 minutes")
 
     # Reverse proxies in front of the app (Render's load balancer = 1). Needed so rate
     # limits see the real client IP from X-Forwarded-For instead of the proxy's.

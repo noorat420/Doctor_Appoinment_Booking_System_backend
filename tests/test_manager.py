@@ -59,6 +59,25 @@ def test_create_doctor(client, manager_header):
     assert User.query.filter_by(email="meera@example.com").one().role == "doctor"
 
 
+def test_doctor_qualifications_and_about(client, manager_header, make_patient, auth_header):
+    body = {**NEW_DOC, "qualifications": "  MBBS, MD (Cardiology)  ", "about": "15 years in cardiac care."}
+    data = client.post("/manager/doctors", json=body, headers=manager_header).get_json()["data"]
+    assert (data["qualifications"], data["about"]) == ("MBBS, MD (Cardiology)", "15 years in cardiac care.")
+    url = f"/manager/doctors/{data['id']}"
+
+    # patients see both on the doctor page
+    ph = auth_header(make_patient())
+    shown = client.get(f"/patient/doctors/{data['id']}", headers=ph).get_json()["data"]
+    assert shown["qualifications"] == "MBBS, MD (Cardiology)" and shown["about"] == "15 years in cardiac care."
+
+    # absent = unchanged, blank = cleared, too long = 400
+    assert client.patch(url, json={"name": "Dr Meera S"}, headers=manager_header).get_json()["data"]["about"]
+    cleared = client.patch(url, json={"about": "  ", "qualifications": None}, headers=manager_header)
+    assert (cleared.get_json()["data"]["about"], cleared.get_json()["data"]["qualifications"]) == (None, None)
+    res = client.patch(url, json={"about": "x" * 1001, "qualifications": "y" * 256}, headers=manager_header)
+    assert res.status_code == 400 and set(res.get_json()["fields"]) == {"about", "qualifications"}
+
+
 def test_create_doctor_validation_reports_every_field(client, manager_header):
     res = client.post("/manager/doctors", json={"name": "A", "email": "nope", "password": "1",
                                                 "designation": "Wizard"}, headers=manager_header)
@@ -291,6 +310,39 @@ def test_doctor_cannot_pick_another_date(client, make_doctor, make_patient, auth
         data = client.get("/doctor/schedule/today", query_string=params,
                           headers=auth_header(doc_user)).get_json()["data"]
         assert data["date"] == "2030-06-15" and data["appointments"] == []
+
+
+def test_doctor_schedule_by_date_with_day_counts(client, make_doctor, make_patient, auth_header, slot):
+    doc_user, doctor = make_doctor()
+    _, other = make_doctor()
+    p = make_patient(name="Future Pat")
+    d3 = TODAY + timedelta(days=3)
+    a1 = seed_appt(doctor, p, slot(doctor, day=d3, start=time(11)))
+    a0 = seed_appt(doctor, p, slot(doctor, day=d3, start=time(9)))
+    seed_appt(doctor, p, slot(doctor, day=d3, start=time(14)), status="cancelled", cancelled_by="patient")
+    seed_appt(doctor, p, slot(doctor, day=TODAY, start=time(16)))
+    seed_appt(doctor, p, slot(doctor, day=TODAY + timedelta(days=31)))      # beyond horizon
+    seed_appt(other, p, slot(other, day=d3, start=time(10)))                # other doctor
+    h = auth_header(doc_user)
+
+    data = client.get("/doctor/schedule", query_string={"date": d3.isoformat()}, headers=h).get_json()["data"]
+    assert data["date"] == d3.isoformat() and data["today"] == "2030-06-15"
+    assert [a["appointment_id"] for a in data["appointments"]] == [a0.id, a1.id]
+    assert len(data["days"]) == 31 and data["days"][0]["date"] == "2030-06-15"
+    counts = {d["date"]: d["count"] for d in data["days"] if d["count"]}
+    assert counts == {"2030-06-15": 1, d3.isoformat(): 2}
+
+    # default = today
+    data = client.get("/doctor/schedule", headers=h).get_json()["data"]
+    assert data["date"] == "2030-06-15" and len(data["appointments"]) == 1
+
+
+def test_doctor_schedule_rejects_dates_outside_window(client, make_doctor, auth_header):
+    doc_user, _ = make_doctor()
+    h = auth_header(doc_user)
+    for bad in ("2030-06-14", "2030-07-16", "not-a-date"):
+        assert client.get("/doctor/schedule", query_string={"date": bad}, headers=h).status_code == 400
+    assert client.get("/doctor/schedule", query_string={"date": "2030-07-15"}, headers=h).status_code == 200
 
 
 def test_doctor_today_uses_clinic_calendar_day_not_utc(client, monkeypatch, make_doctor, make_patient,

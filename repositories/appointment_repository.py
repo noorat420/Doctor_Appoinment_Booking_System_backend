@@ -1,7 +1,7 @@
 # Appointment Repository - Database operations for Appointment model
 from datetime import date, time
 
-from sqlalchemy import and_, not_, or_
+from sqlalchemy import and_, func, not_, or_
 
 from extensions import db
 from models.appointment import CANCELLED, COMPLETED, SCHEDULED, Appointment
@@ -86,6 +86,23 @@ class AppointmentRepository:
             .order_by(AvailabilitySlot.start_time, Appointment.id)
             .all()
         )
+
+    @staticmethod
+    def count_doctor_days(doctor_id: int, from_date: date, to_date: date) -> dict[date, int]:
+        """Non-cancelled appointment count per day in [from_date, to_date] (days with none omitted)."""
+        rows = (
+            db.session.query(AvailabilitySlot.date, func.count(Appointment.id))
+            .join(Appointment, Appointment.slot_id == AvailabilitySlot.id)
+            .filter(
+                Appointment.doctor_id == doctor_id,
+                Appointment.status != CANCELLED,
+                AvailabilitySlot.date >= from_date,
+                AvailabilitySlot.date <= to_date,
+            )
+            .group_by(AvailabilitySlot.date)
+            .all()
+        )
+        return {day: count for day, count in rows}
 
     @staticmethod
     def search(*, today: date, now_time: time, doctor_id: int | None = None,

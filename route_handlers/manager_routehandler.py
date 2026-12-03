@@ -11,7 +11,7 @@ from route_handlers.auth_routehandler import MAX_PASSWORD_LEN, validated_signup
 from utils.catalog import DESIGNATIONS, SPECIALIZATIONS
 from utils.security import hash_password
 from utils.timeutils import clinic_now
-from utils.validation import ValidationError, parse_choice, parse_email, parse_str
+from utils.validation import ValidationError, parse_choice, parse_email, parse_phone, parse_str
 
 DOCTOR_NOT_FOUND = ({"error": "Doctor not found"}, 404)
 EMAIL_TAKEN = ({"error": "User already exists with this email",
@@ -24,8 +24,11 @@ def doctor_dict(doctor, upcoming: int | None = None) -> dict:
         "user_id": doctor.user_id,
         "name": doctor.user.name,
         "email": doctor.user.email,
+        "phone": doctor.user.phone,
         "designation": doctor.designation,
         "specialization": doctor.specialization,
+        "qualifications": doctor.qualifications,
+        "about": doctor.about,
         "is_active": doctor.is_active,
     }
     if upcoming is not None:
@@ -39,14 +42,41 @@ def _upcoming(doctor_id: int) -> int:
                                                            now.time().replace(tzinfo=None))
 
 
+OPTIONAL_TEXT = (  # (field, label, max length) — blank/None clears the value
+    ("qualifications", "Qualifications", 255),
+    ("about", "About", 1000),
+)
+
+
+def _optional_phone(value) -> str | None:
+    """Doctor's WhatsApp number (password-reset codes). Blank/None = none."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return parse_phone(value)
+
+
+def _optional_text(value, field: str, label: str, max_len: int) -> str | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return parse_str(value, field, label=label, max_len=max_len)
+
+
 def _profile_fields(data: dict, *, partial: bool) -> dict:
-    """designation / specialization from the catalog. With partial=True absent keys are skipped."""
+    """designation / specialization from the catalog, plus optional qualifications / about.
+    With partial=True absent keys are skipped."""
     out, errors = {}, {}
     for field, choices in (("designation", DESIGNATIONS), ("specialization", SPECIALIZATIONS)):
         if partial and field not in data:
             continue
         try:
             out[field] = parse_choice(data.get(field), field, choices, label=field)
+        except ValidationError as err:
+            errors.update(err.fields)
+    for field, label, max_len in OPTIONAL_TEXT:
+        if field not in data:
+            continue
+        try:
+            out[field] = _optional_text(data[field], field, label, max_len)
         except ValidationError as err:
             errors.update(err.fields)
     if errors:
@@ -87,6 +117,10 @@ class ManagerController:
             values.update(_profile_fields(data, partial=False))
         except ValidationError as err:
             errors.update(err.fields)
+        try:
+            values["phone"] = _optional_phone(data.get("phone"))
+        except ValidationError as err:
+            errors.update(err.fields)
         if errors:
             raise ValidationError("Please fix the highlighted fields", errors)
 
@@ -94,8 +128,11 @@ class ManagerController:
             return EMAIL_TAKEN
         try:
             user = UserRepository.add(name=values["name"], email=values["email"],
-                                      password_hash=hash_password(values["password"]), role="doctor")
+                                      password_hash=hash_password(values["password"]), role="doctor",
+                                      phone=values["phone"])
             doctor = DoctorRepository.add(user.id, values["designation"], values["specialization"])
+            doctor.qualifications = values.get("qualifications")
+            doctor.about = values.get("about")
             db.session.commit()
         except IntegrityError:
             db.session.rollback()
@@ -120,6 +157,7 @@ class ManagerController:
             "email": lambda v: parse_email(v),
             "password": lambda v: parse_str(v, "password", label="Password", min_len=6,
                                             max_len=MAX_PASSWORD_LEN, strip=False),
+            "phone": _optional_phone,  # blank clears it
         }
         for field, parse in parsers.items():
             if field in data and not (field == "password" and data[field] in (None, "")):
@@ -147,6 +185,8 @@ class ManagerController:
                 user.email = user_values["email"]
             if "password" in user_values:
                 user.password_hash = hash_password(user_values["password"])
+            if "phone" in user_values:
+                user.phone = user_values["phone"]
             for field, value in profile_values.items():
                 setattr(doctor, field, value)
             db.session.commit()

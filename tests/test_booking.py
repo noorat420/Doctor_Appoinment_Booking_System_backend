@@ -381,6 +381,7 @@ def test_get_single_doctor(client, patient, make_doctor):
     assert res.status_code == 200
     assert res.get_json()["data"] == {
         "id": doc.id, "name": "Asha Rao", "designation": doc.designation, "specialization": "Cardiology",
+        "qualifications": None, "about": None,
     }
     assert client.get("/patient/doctors/9999", headers=h).status_code == 404
 

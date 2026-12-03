@@ -20,7 +20,7 @@ def register_routes(app, limiter):
     Access model (enforced here, per route):
       patient  - self-registers; browses active doctors, books/cancels own appointments
       manager  - no self-registration; manages doctors, slots and all appointments
-      doctor   - read-only: today's own schedule, nothing else
+      doctor   - read-only: own schedule, today up to 30 days ahead
     """
 
     # ---------------- HEALTH ----------------
@@ -51,6 +51,20 @@ def register_routes(app, limiter):
             password=data.get("password"),
             portal=data.get("portal")
         )
+
+    @app.route("/auth/password/forgot", methods=["POST"])
+    @limiter.limit(config_limit("RATELIMIT_PASSWORD_FORGOT"))
+    def forgot_password():
+        """Any role. Sends a 6-digit code to the account's WhatsApp number (if any)."""
+        data = get_json_body()
+        return AuthController.forgot_password(data.get("email"), data.get("portal"))
+
+    @app.route("/auth/password/reset", methods=["POST"])
+    @limiter.limit(config_limit("RATELIMIT_PASSWORD_RESET"))
+    def reset_password():
+        data = get_json_body()
+        return AuthController.reset_password(data.get("email"), data.get("code"),
+                                             data.get("password"), data.get("portal"))
 
     @app.route("/auth/me", methods=["GET"])
     @roles_required("patient", "doctor", "manager")
@@ -107,12 +121,18 @@ def register_routes(app, limiter):
         return AppointmentController.cancel(appointment_id, cancelled_by="patient",
                                             patient_id=current_user_id())
 
-    # ---------------- DOCTOR (read-only, today only) ----------------
+    # ---------------- DOCTOR (read-only) ----------------
     @app.route("/doctor/schedule/today", methods=["GET"])
     @require_doctor
     def doctor_today_schedule():
-        # Deliberately takes no date parameter: doctors only ever see the clinic's today.
+        # Takes no date parameter: always the clinic's today.
         return DoctorController.get_today_schedule(current_user_id())
+
+    @app.route("/doctor/schedule", methods=["GET"])
+    @require_doctor
+    def doctor_schedule():
+        # ?date=YYYY-MM-DD, today..today+30 (clinic time); defaults to today.
+        return DoctorController.get_schedule(current_user_id(), request.args.get("date"))
 
     # ---------------- MANAGER: doctors ----------------
     @app.route("/manager/doctors", methods=["GET"])

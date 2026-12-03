@@ -7,7 +7,8 @@ from flask_jwt_extended import create_access_token
 from utils.decorators import roles_required
 
 # twilio_status_callback is public but signature-checked (tests/test_whatsapp.py).
-PUBLIC_ENDPOINTS = {"static", "health_check", "register", "login", "twilio_status_callback"}
+PUBLIC_ENDPOINTS = {"static", "health_check", "register", "login", "twilio_status_callback",
+                    "forgot_password", "reset_password"}
 
 PATIENT_ONLY = [
     ("GET", "/patient/doctors"),
@@ -21,6 +22,7 @@ PATIENT_ONLY = [
 
 DOCTOR_ONLY = [
     ("GET", "/doctor/schedule/today"),
+    ("GET", "/doctor/schedule"),
 ]
 
 MANAGER_ONLY = [

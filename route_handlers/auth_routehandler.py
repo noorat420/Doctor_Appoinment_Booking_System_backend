@@ -2,9 +2,12 @@
 #
 # Only patients self-register. Doctor accounts are created by a manager
 # (ManagerController.create_doctor); manager accounts by `flask create-manager`.
+import re
+
 from flask_jwt_extended import create_access_token
 from repositories.user_repository import UserRepository
 from repositories.doctor_repository import DoctorRepository
+from services import password_reset
 from utils.security import hash_password, verify_password
 from utils.validation import ValidationError, parse_email, parse_phone, parse_str
 
@@ -114,6 +117,37 @@ class AuthController:
             "role": user.role,
             "phone": user.phone,
         }, 200
+
+    # ---------------- forgot password (WhatsApp code, all roles) ----------------
+    @staticmethod
+    def _reset_target(email, portal):
+        if portal is not None and portal not in PORTALS:
+            raise ValidationError("Invalid portal", {"portal": "Must be 'patient', 'doctor' or 'manager'"})
+        return parse_email(email).strip()
+
+    @staticmethod
+    def forgot_password(email, portal=None):
+        email = AuthController._reset_target(email, portal)
+        password_reset.request_reset(email, portal)
+        return {"message": password_reset.GENERIC_SENT}, 200
+
+    @staticmethod
+    def reset_password(email, code, password, portal=None):
+        errors = {}
+        try:
+            email = AuthController._reset_target(email, portal)
+        except ValidationError as err:
+            errors.update(err.fields)
+        if not isinstance(code, str) or not re.fullmatch(r"\d{6}", code.strip()):
+            errors["code"] = "Enter the 6-digit code"
+        try:
+            password = parse_str(password, "password", label="Password", min_len=6,
+                                 max_len=MAX_PASSWORD_LEN, strip=False)
+        except ValidationError as err:
+            errors.update(err.fields)
+        if errors:
+            raise ValidationError("Please fix the highlighted fields", errors)
+        return password_reset.reset_password(email, portal, code.strip(), password)
 
     @staticmethod
     def update_phone(user_id: int, phone):

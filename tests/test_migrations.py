@@ -18,7 +18,7 @@ from factory import create_app
 
 MIGRATIONS = str(Path(__file__).resolve().parent.parent / "migrations")
 BASE_REV = "1e00cca91a97"
-HEAD_REV = "2b1_manager_role"
+HEAD_REV = "2b3_password_reset"
 
 BACKENDS = ["sqlite"]
 if (os.getenv("TEST_DATABASE_URL") or "").startswith("postgresql"):
