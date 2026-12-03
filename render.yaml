@@ -6,7 +6,7 @@ services:
     runtime: python
     plan: free
     region: virginia           # same region as the Neon DB (us-east-1): every query is a round trip
-    branch: phase1_role_security
+    branch: appoinment_system_backend
     buildCommand: pip install -r requirements.txt
     # Free plan has no pre-deploy step, so migrations run at startup (no-op when up to date).
     # One worker: the rate limiter's memory storage is per process.
