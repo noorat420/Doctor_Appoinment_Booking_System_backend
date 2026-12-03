@@ -1,4 +1,4 @@
-"""Task 1.1 — @roles_required on every non-public route."""
+"""RBAC: every non-public route is guarded, and each role reaches only its own routes."""
 from datetime import timedelta
 
 import pytest
@@ -7,10 +7,48 @@ from flask_jwt_extended import create_access_token
 from utils.decorators import roles_required
 
 # twilio_status_callback is public but signature-checked (tests/test_whatsapp.py).
-PUBLIC_ENDPOINTS = {"static", "health_check", "register", "register_doctor", "login",
-                    "twilio_status_callback"}
+PUBLIC_ENDPOINTS = {"static", "health_check", "register", "login", "twilio_status_callback"}
+
+PATIENT_ONLY = [
+    ("GET", "/patient/doctors"),
+    ("GET", "/patient/doctors/1"),
+    ("GET", "/patient/doctors/1/availability"),
+    ("POST", "/appointments"),
+    ("GET", "/appointments/my"),
+    ("POST", "/appointments/1/cancel"),
+    ("PUT", "/patient/profile/phone"),
+]
 
 DOCTOR_ONLY = [
+    ("GET", "/doctor/schedule/today"),
+]
+
+MANAGER_ONLY = [
+    ("GET", "/manager/doctors"),
+    ("POST", "/manager/doctors"),
+    ("GET", "/manager/doctors/1"),
+    ("PATCH", "/manager/doctors/1"),
+    ("PATCH", "/manager/doctors/1/status"),
+    ("GET", "/manager/doctors/1/slots"),
+    ("POST", "/manager/doctors/1/slots/bulk"),
+    ("POST", "/manager/doctors/1/slots/block-day"),
+    ("GET", "/manager/doctors/1/availability"),
+    ("PATCH", "/manager/slots/1"),
+    ("DELETE", "/manager/slots/1"),
+    ("GET", "/manager/appointments"),
+    ("POST", "/manager/appointments"),
+    ("POST", "/manager/appointments/1/cancel"),
+    ("GET", "/manager/patients"),
+]
+
+ANY_ROLE = [
+    ("GET", "/auth/me"),
+]
+
+ROUTES_BY_ROLE = {"patient": PATIENT_ONLY, "doctor": DOCTOR_ONLY, "manager": MANAGER_ONLY}
+
+# Endpoints doctors used to have. They must stay gone: doctors are read-only, today only.
+REMOVED_DOCTOR_ROUTES = [
     ("GET", "/doctor/dashboard"),
     ("GET", "/doctor/profile"),
     ("POST", "/doctor/profile"),
@@ -22,21 +60,7 @@ DOCTOR_ONLY = [
     ("PATCH", "/doctor/slots/1"),
     ("DELETE", "/doctor/slots/1"),
     ("POST", "/doctor/slots/block-day"),
-]
-
-PATIENT_ONLY = [
-    ("GET", "/patient/dashboard"),
-    ("GET", "/patient/doctors"),
-    ("GET", "/patient/doctors/1"),
-    ("GET", "/patient/doctors/1/availability"),
-    ("POST", "/appointments"),
-    ("GET", "/appointments/my"),
-    ("PUT", "/patient/profile/phone"),
-]
-
-ANY_ROLE = [
-    ("GET", "/auth/me"),
-    ("POST", "/appointments/1/cancel"),
+    ("POST", "/auth/register/doctor"),
 ]
 
 
@@ -54,9 +78,17 @@ def _protected_rules(app):
             yield method, url
 
 
+def _user_for(role, make_patient, make_doctor, make_manager):
+    if role == "patient":
+        return make_patient()
+    if role == "doctor":
+        return make_doctor()[0]
+    return make_manager()
+
+
 def test_route_lists_cover_every_protected_rule(app):
     """Fails if a new route is added without being classified in this file."""
-    assert set(_protected_rules(app)) == set(DOCTOR_ONLY + PATIENT_ONLY + ANY_ROLE)
+    assert set(_protected_rules(app)) == set(PATIENT_ONLY + DOCTOR_ONLY + MANAGER_ONLY + ANY_ROLE)
 
 
 def test_every_protected_route_requires_token(app, client):
@@ -66,34 +98,47 @@ def test_every_protected_route_requires_token(app, client):
         assert res.get_json() == {"error": "Authentication required"}
 
 
-@pytest.mark.parametrize("method,url", DOCTOR_ONLY)
-def test_patient_token_forbidden_on_doctor_routes(client, make_patient, auth_header, method, url):
-    res = _call(client, method, url, auth_header(make_patient()))
-    assert res.status_code == 403
-    assert res.get_json() == {"error": "Forbidden"}
+@pytest.mark.parametrize("caller", ["patient", "doctor", "manager"])
+@pytest.mark.parametrize("owner", ["patient", "doctor", "manager"])
+def test_role_cannot_reach_other_roles_routes(client, make_patient, make_doctor, make_manager,
+                                              auth_header, caller, owner):
+    if caller == owner:
+        pytest.skip("own routes")
+    headers = auth_header(_user_for(caller, make_patient, make_doctor, make_manager))
+    for method, url in ROUTES_BY_ROLE[owner]:
+        res = _call(client, method, url, headers)
+        assert res.status_code == 403, f"{caller} -> {method} {url}: {res.status_code}"
+        assert res.get_json() == {"error": "Forbidden"}
 
 
-@pytest.mark.parametrize("method,url", PATIENT_ONLY)
-def test_doctor_token_forbidden_on_patient_routes(client, make_doctor, auth_header, method, url):
+@pytest.mark.parametrize("role", ["patient", "doctor", "manager"])
+def test_own_routes_pass_the_guard(client, make_patient, make_doctor, make_manager, auth_header, role):
+    """Reaching the controller (anything but 401/403) proves the guard let the role through."""
+    headers = auth_header(_user_for(role, make_patient, make_doctor, make_manager))
+    for method, url in ROUTES_BY_ROLE[role] + ANY_ROLE:
+        res = _call(client, method, url, headers)
+        assert res.status_code not in (401, 403), f"{role} -> {method} {url}: {res.status_code}"
+
+
+@pytest.mark.parametrize("method,url", REMOVED_DOCTOR_ROUTES)
+def test_old_doctor_write_routes_are_gone(client, make_doctor, auth_header, method, url):
     user, _ = make_doctor()
     res = _call(client, method, url, auth_header(user))
-    assert res.status_code == 403
-    assert res.get_json() == {"error": "Forbidden"}
-
-
-def test_any_role_routes_accept_both_roles(client, make_patient, make_doctor, auth_header):
-    doctor_user, _ = make_doctor()
-    for user in (make_patient(), doctor_user):
-        assert client.get("/auth/me", headers=auth_header(user)).status_code == 200
-        # appointment 1 doesn't exist: passing the role guard means we reach the controller (404).
-        res = client.post("/appointments/1/cancel", headers=auth_header(user))
-        assert res.status_code == 404
+    assert res.status_code in (404, 405), f"{method} {url} -> {res.status_code}"
 
 
 def test_token_without_role_claim_forbidden(app, client, make_patient):
     token = create_access_token(identity=str(make_patient().id))
     res = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert res.status_code == 403
+
+
+def test_forged_role_claim_is_still_checked_per_route(app, client, make_patient):
+    """A token claiming an unknown role gets nowhere."""
+    token = create_access_token(identity=str(make_patient().id), additional_claims={"role": "admin"})
+    headers = {"Authorization": f"Bearer {token}"}
+    for method, url in PATIENT_ONLY + DOCTOR_ONLY + MANAGER_ONLY + ANY_ROLE:
+        assert _call(client, method, url, headers).status_code == 403
 
 
 def test_expired_token_401(app, client, make_patient):

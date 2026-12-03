@@ -6,7 +6,7 @@ import pytest
 from extensions import db
 from factory import create_app
 from repositories.availability_repository import AvailabilityRepository
-from tests.conftest import TEST_INVITE_CODE, TEST_PASSWORD
+from tests.conftest import TEST_PASSWORD
 
 LIMITS = {
     "RATELIMIT_ENABLED": True,
@@ -23,7 +23,6 @@ def _make_app(**extra):
         "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
         "JWT_SECRET_KEY": "test-jwt-secret-key-that-is-at-least-32-bytes",
         "SECRET_KEY": "test-secret",
-        "DOCTOR_INVITATION_CODE": TEST_INVITE_CODE,
         **LIMITS,
         **extra,
     })
@@ -62,13 +61,13 @@ def test_successful_logins_do_not_count(client, make_patient):
         assert _login(client, "ok@example.com", TEST_PASSWORD).status_code == 200
 
 
-def test_signup_limited_including_doctor_code_guessing(client):
+def test_signup_limited(client):
     for i in range(2):
-        res = client.post("/auth/register/doctor", json={"name": "Dr Guess", "email": f"g{i}@example.com",
-                                                         "password": "secret1", "invitation_code": f"try{i}"})
-        assert res.status_code == 403
-    res = client.post("/auth/register/doctor", json={"name": "Dr Guess", "email": "g9@example.com",
-                                                     "password": "secret1", "invitation_code": TEST_INVITE_CODE})
+        res = client.post("/auth/register", json={"name": "Pat Guess", "email": f"g{i}@example.com",
+                                                    "password": "secret1", "phone": "9876543210"})
+        assert res.status_code == 201
+    res = client.post("/auth/register", json={"name": "Pat Guess", "email": "g9@example.com",
+                                                "password": "secret1", "phone": "9876543210"})
     assert res.status_code == 429
 
 

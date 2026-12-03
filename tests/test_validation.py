@@ -24,9 +24,10 @@ def assert_error_shape(res, status):
 
 
 @pytest.fixture
-def doctor_h(make_doctor, auth_header):
-    user, doctor = make_doctor()
-    return auth_header(user), doctor
+def doctor_h(make_doctor, manager_header):
+    """(manager headers, a doctor to act on)."""
+    _, doctor = make_doctor()
+    return manager_header, doctor
 
 
 @pytest.fixture
@@ -39,13 +40,14 @@ def patient_h(make_patient, auth_header):
 JSON_ENDPOINTS = [
     # (method, url, who)
     ("POST", "/auth/register", None),
-    ("POST", "/auth/register/doctor", None),
     ("POST", "/auth/login", None),
-    ("POST", "/doctor/profile", "doctor"),
-    ("POST", "/doctor/availability", "doctor"),
-    ("POST", "/doctor/slots/bulk", "doctor"),
-    ("PATCH", "/doctor/slots/{slot}", "doctor"),
-    ("POST", "/doctor/slots/block-day", "doctor"),
+    ("POST", "/manager/doctors", "manager"),
+    ("PATCH", "/manager/doctors/{doctor}", "manager"),
+    ("PATCH", "/manager/doctors/{doctor}/status", "manager"),
+    ("POST", "/manager/doctors/{doctor}/slots/bulk", "manager"),
+    ("PATCH", "/manager/slots/{slot}", "manager"),
+    ("POST", "/manager/doctors/{doctor}/slots/block-day", "manager"),
+    ("POST", "/manager/appointments", "manager"),
     ("POST", "/appointments", "patient"),
 ]
 
@@ -61,34 +63,36 @@ BAD_BODIES = [
 @pytest.mark.parametrize("method,url,who", JSON_ENDPOINTS)
 @pytest.mark.parametrize("body", BAD_BODIES)
 def test_malformed_body_is_400_json(client, doctor_h, patient_h, method, url, who, body):
-    headers = {"doctor": doctor_h[0], "patient": patient_h}.get(who, {})
+    headers = {"manager": doctor_h[0], "patient": patient_h}.get(who, {})
     slot = AvailabilityRepository.create(doctor_id=doctor_h[1].id, slot_date=FAR_FUTURE,
                                          start_time=time(9), end_time=time(9, 30))
-    res = client.open(url.format(slot=slot.id), method=method, headers=headers, **body)
+    res = client.open(url.format(slot=slot.id, doctor=doctor_h[1].id), method=method, headers=headers, **body)
     assert_error_shape(res, 400)
 
 
 WRONG_TYPES = [
     ("POST", "/auth/register", None, {"name": 123, "email": ["x"], "password": {"a": 1}, "role": "patient"}),
-    ("POST", "/auth/register/doctor", None, {"name": True, "email": 5, "password": 7, "invitation_code": 1}),
     ("POST", "/auth/login", None, {"email": 1, "password": 2}),
     ("POST", "/auth/login", None, {"email": "a@b.co", "password": ["x"]}),
-    ("POST", "/doctor/profile", "doctor", {"designation": 1, "specialization": None}),
-    ("POST", "/doctor/availability", "doctor", {"date": 20990105, "start_time": 9, "end_time": 10}),
-    ("POST", "/doctor/slots/bulk", "doctor", {"start_date": 1, "end_date": 2, "start_time": 3, "end_time": 4,
-                                              "interval_minutes": "x", "weekdays": "Mon"}),
-    ("PATCH", "/doctor/slots/{slot}", "doctor", {"status": 1}),
-    ("POST", "/doctor/slots/block-day", "doctor", {"date": 5}),
+    ("POST", "/manager/doctors", "manager", {"name": True, "email": 5, "password": 7,
+                                             "designation": 1, "specialization": None}),
+    ("PATCH", "/manager/doctors/{doctor}", "manager", {"name": 5, "designation": 1}),
+    ("PATCH", "/manager/doctors/{doctor}/status", "manager", {"is_active": "yes"}),
+    ("POST", "/manager/doctors/{doctor}/slots/bulk", "manager",
+     {"start_date": 1, "end_date": 2, "start_time": 3, "end_time": 4, "interval_minutes": "x", "weekdays": "Mon"}),
+    ("PATCH", "/manager/slots/{slot}", "manager", {"status": 1}),
+    ("POST", "/manager/doctors/{doctor}/slots/block-day", "manager", {"date": 5}),
+    ("POST", "/manager/appointments", "manager", {"patient_id": "abc", "slot_id": 1}),
     ("POST", "/appointments", "patient", {"slot_id": [1]}),
 ]
 
 
 @pytest.mark.parametrize("method,url,who,payload", WRONG_TYPES)
 def test_wrong_types_are_400_with_fields(client, doctor_h, patient_h, method, url, who, payload):
-    headers = {"doctor": doctor_h[0], "patient": patient_h}.get(who, {})
+    headers = {"manager": doctor_h[0], "patient": patient_h}.get(who, {})
     slot = AvailabilityRepository.create(doctor_id=doctor_h[1].id, slot_date=FAR_FUTURE,
                                          start_time=time(9), end_time=time(9, 30))
-    res = client.open(url.format(slot=slot.id), method=method, headers=headers, json=payload)
+    res = client.open(url.format(slot=slot.id, doctor=doctor_h[1].id), method=method, headers=headers, json=payload)
     body = assert_error_shape(res, 400)
     assert body.get("fields"), body
 
@@ -120,22 +124,13 @@ def test_register_trims_name_and_email(client):
     assert login.status_code == 200 and login.get_json()["name"] == "Alice Doe"
 
 
-def test_register_invalid_role(client):
-    body = assert_error_shape(client.post("/auth/register", json={"name": "Alice", "email": "a@b.co",
-                                                                  "password": "secret1", "role": "admin"}), 400)
-    assert "role" in body["fields"]
-
-
-def test_doctor_register_code_rules(client):
-    base = {"name": "Dr Who", "email": "who@example.com", "password": "secret1"}
-    body = assert_error_shape(client.post("/auth/register/doctor", json=base), 400)
-    assert "invitation_code" in body["fields"]
-    body = assert_error_shape(client.post("/auth/register/doctor", json={**base, "invitation_code": "nope"}), 403)
-    assert body["fields"] == {"invitation_code": "Invitation code is invalid"}
-    # Field errors are reported before the code is checked (no code oracle for bad payloads).
-    body = assert_error_shape(client.post("/auth/register/doctor",
-                                          json={**base, "email": "bad", "invitation_code": "nope"}), 400)
-    assert set(body["fields"]) == {"email"}
+@pytest.mark.parametrize("role", ["admin", "doctor", "manager"])
+def test_register_non_patient_role_forbidden(client, role):
+    res = client.post("/auth/register", json={"name": "Alice", "email": "a@b.co", "password": "secret1",
+                                              "phone": "9876543210", "role": role})
+    assert_error_shape(res, 403)
+    from models.user import User
+    assert User.query.count() == 0
 
 
 def test_login_overlong_password_is_plain_401(client, make_patient):
@@ -148,15 +143,16 @@ def test_login_missing_fields_named(client):
     assert set(body["fields"]) == {"email", "password"}
 
 
-# ---------------------------------------------------------------- doctor profile / legacy slot
+# ---------------------------------------------------------------- doctor profile (manager-edited)
 
 def test_doctor_profile_choices(client, doctor_h):
-    h, _ = doctor_h
-    body = assert_error_shape(client.post("/doctor/profile", json={"designation": "Wizard",
-                                                                   "specialization": "Alchemy"}, headers=h), 400)
+    h, doctor = doctor_h
+    url = f"/manager/doctors/{doctor.id}"
+    body = assert_error_shape(client.patch(url, json={"designation": "Wizard",
+                                                      "specialization": "Alchemy"}, headers=h), 400)
     assert set(body["fields"]) == {"designation", "specialization"}
-    ok = client.post("/doctor/profile", json={"designation": "MD", "specialization": "Cardiologist"}, headers=h)
-    assert ok.status_code == 200 and ok.get_json()["specialization"] == "Cardiologist"
+    ok = client.patch(url, json={"designation": "MD", "specialization": "Cardiologist"}, headers=h)
+    assert ok.status_code == 200 and ok.get_json()["data"]["specialization"] == "Cardiologist"
 
 
 def test_catalog_matches_frontend_lists():
@@ -176,17 +172,6 @@ def test_catalog_matches_frontend_lists():
 
     assert js_list("DESIGNATIONS") == DESIGNATIONS
     assert js_list("SPECIALIZATIONS") == SPECIALIZATIONS
-
-
-@pytest.mark.parametrize("payload,field", [
-    ({"date": "2000-01-01", "start_time": "09:00", "end_time": "10:00"}, "date"),
-    ({"date": "2099-01-05", "start_time": "9am", "end_time": "10:00"}, "start_time"),
-    ({"date": "2099-01-05", "start_time": "10:00", "end_time": "09:00"}, "end_time"),
-    ({"date": "2099-01-05", "start_time": "09:00"}, "end_time"),
-])
-def test_legacy_availability_validation(client, doctor_h, payload, field):
-    body = assert_error_shape(client.post("/doctor/availability", json=payload, headers=doctor_h[0]), 400)
-    assert field in body["fields"]
 
 
 # ---------------------------------------------------------------- generic errors

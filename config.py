@@ -5,12 +5,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 # Dev-only fallbacks. In production these must be overridden by real env vars.
 DEV_SECRET_KEY = "dev-secret"
 DEV_JWT_SECRET_KEY = "jwt-dev-secret"
-DEV_DOCTOR_INVITATION_CODE = "DOC2024SECRET"
 
 REQUIRED_IN_PRODUCTION = {
     "SECRET_KEY": DEV_SECRET_KEY,
     "JWT_SECRET_KEY": DEV_JWT_SECRET_KEY,
-    "DOCTOR_INVITATION_CODE": DEV_DOCTOR_INVITATION_CODE,
     "DATABASE_URL": None,
 }
 
@@ -49,9 +47,6 @@ class Config:
     # Twilio reports delivery results (incl. "not a WhatsApp user") here. Unset = no delivery
     # tracking: status stays 'queued' after Twilio accepts the message.
     TWILIO_STATUS_CALLBACK_URL = os.getenv("TWILIO_STATUS_CALLBACK_URL")
-
-    # Doctor registration
-    DOCTOR_INVITATION_CODE = os.getenv("DOCTOR_INVITATION_CODE", DEV_DOCTOR_INVITATION_CODE)
 
     # Slot dates/times are clinic-local wall time in this zone.
     CLINIC_TIMEZONE = os.getenv("CLINIC_TIMEZONE", "Asia/Kolkata")

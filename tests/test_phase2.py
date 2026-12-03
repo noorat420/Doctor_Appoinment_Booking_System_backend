@@ -1,4 +1,4 @@
-"""Phase 2 behaviour: slot status (2.1), appointment history (2.2), doctor soft-deactivate (2.3)."""
+"""Slot status, appointment history, and manager-controlled doctor deactivation."""
 from datetime import time, timedelta
 
 import pytest
@@ -31,24 +31,11 @@ def _book(client, headers, slot_id):
 
 # ---------------- 2.1 slot status ----------------
 
-def test_legacy_create_slot_sets_status_and_flag(client, make_doctor, auth_header):
-    user, doctor = make_doctor()
-    day = (clinic_today() + timedelta(days=3)).isoformat()
-    res = client.post("/doctor/availability", headers=auth_header(user),
-                      json={"date": day, "start_time": "10:00", "end_time": "10:30"})
-    assert res.status_code == 201
-    slot = db.session.get(AvailabilitySlot, res.get_json()["slot_id"])
+def test_new_slot_defaults(make_doctor, make_slot):
+    _, doctor = make_doctor()
+    slot = make_slot(doctor)
     assert (slot.status, slot.is_booked) == ("available", False)
     assert slot.created_at is not None
-
-
-def test_legacy_create_duplicate_slot_409(client, make_doctor, auth_header):
-    user, _ = make_doctor()
-    body = {"date": (clinic_today() + timedelta(days=3)).isoformat(),
-            "start_time": "10:00", "end_time": "10:30"}
-    assert client.post("/doctor/availability", headers=auth_header(user), json=body).status_code == 201
-    res = client.post("/doctor/availability", headers=auth_header(user), json=body)
-    assert res.status_code == 409
 
 
 def test_booking_writes_status_and_flag(client, make_patient, make_doctor, make_slot, auth_header):
@@ -84,19 +71,24 @@ def test_book_cancel_rebook_keeps_history(client, make_patient, make_doctor, mak
     assert _book(client, p2, slot.id).status_code == 201
 
     rows = Appointment.query.filter_by(slot_id=slot.id).order_by(Appointment.id).all()
-    assert [r.status for r in rows] == ["cancelled", "booked"]
+    assert [r.status for r in rows] == ["cancelled", "scheduled"]
     assert rows[0].cancelled_by == "patient"
     assert rows[0].cancelled_at is not None
     db.session.refresh(slot)
     assert slot.status == "booked"
 
 
-def test_doctor_cancel_records_who(client, make_patient, make_doctor, make_slot, auth_header):
-    doc_user, doctor = make_doctor()
+def test_manager_cancel_records_who_and_reopens_slot(client, make_patient, make_doctor, make_slot,
+                                                     auth_header, manager_header):
+    _, doctor = make_doctor()
     slot = make_slot(doctor)
     appt_id = _book(client, auth_header(make_patient()), slot.id).get_json()["appointment_id"]
-    assert client.post(f"/appointments/{appt_id}/cancel", headers=auth_header(doc_user)).status_code == 200
-    assert db.session.get(Appointment, appt_id).cancelled_by == "doctor"
+    res = client.post(f"/manager/appointments/{appt_id}/cancel", headers=manager_header)
+    assert res.status_code == 200 and res.get_json()["slot_reopened"] is True
+    appt = db.session.get(Appointment, appt_id)
+    assert (appt.status, appt.cancelled_by, appt.booked_by) == ("cancelled", "manager", "patient")
+    db.session.refresh(slot)
+    assert slot.status == "available"
 
 
 def test_second_booking_on_same_slot_409(client, make_patient, make_doctor, make_slot, auth_header):
@@ -117,73 +109,92 @@ def test_db_index_rejects_second_active_booking_even_if_slot_says_available(
     db.session.commit()
 
     assert _book(client, auth_header(make_patient()), slot.id).status_code == 409
-    assert Appointment.query.filter_by(slot_id=slot.id, status="booked").count() == 1
+    assert Appointment.query.filter_by(slot_id=slot.id, status="scheduled").count() == 1
 
 
-# ---------------- 2.3 doctor soft-deactivate ----------------
+# ---------------- manager deactivates / reactivates a doctor ----------------
 
-def test_delete_account_soft_deactivates(client, app, make_patient, make_doctor, make_slot,
-                                         auth_header, sent_whatsapp):
-    doc_user, doctor = make_doctor(email="leaving@example.com")
-    patient = make_patient(email="pat@example.com", phone="+919800000002")
-    p_headers = auth_header(patient)
-
-    past = make_slot(doctor, days_ahead=-3)
-    past_appt = Appointment(doctor_id=doctor.id, patient_id=patient.id, slot_id=past.id, status="booked")
-    AvailabilityRepository.mark_as_booked(past)
-    db.session.add(past_appt)
-    db.session.commit()
-
-    future_free = make_slot(doctor, start=time(9))
-    future_booked = make_slot(doctor, start=time(10), end=time(10, 30))
-    appt_id = _book(client, p_headers, future_booked.id).get_json()["appointment_id"]
-    sent_whatsapp.clear()
-
-    res = client.delete("/doctor/account", headers=auth_header(doc_user))
-    assert res.status_code == 200
-    assert res.get_json()["cancelled_appointments"] == 1
-
-    db.session.expire_all()
-    assert db.session.get(Doctor, doctor.id).is_active is False
-    assert db.session.get(User, doc_user.id) is not None            # user row kept
-    assert db.session.get(AvailabilitySlot, future_free.id).status == "blocked"
-    assert db.session.get(AvailabilitySlot, future_booked.id).status == "blocked"
-    assert db.session.get(AvailabilitySlot, past.id).status == "booked"   # history untouched
-    cancelled = db.session.get(Appointment, appt_id)
-    assert (cancelled.status, cancelled.cancelled_by) == ("cancelled", "doctor")
-    assert db.session.get(Appointment, past_appt.id).status == "booked"
-    assert [m["To"] for m in sent_whatsapp] == ["whatsapp:+919800000002"]  # patient only
-    assert cancelled.whatsapp_kind == "cancellation"
-
-    # patient still sees their history with the doctor's name
-    mine = client.get("/appointments/my", headers=p_headers).get_json()["data"]
-    assert {a["appointment_id"] for a in mine} == {appt_id, past_appt.id}
+def _set_active(client, manager_header, doctor, active):
+    return client.patch(f"/manager/doctors/{doctor.id}/status", json={"is_active": active},
+                        headers=manager_header)
 
 
-def test_deactivated_doctor_hidden_and_locked_out(client, make_patient, make_doctor, make_slot, auth_header):
+def test_deactivation_hides_doctor_and_rejects_new_bookings(client, make_patient, make_doctor, make_slot,
+                                                           auth_header, manager_header, sent_whatsapp):
     doc_user, doctor = make_doctor(email="gone@example.com")
     _, other = make_doctor()
-    make_slot(doctor)
-    client.delete("/doctor/account", headers=auth_header(doc_user))
-    p_headers = auth_header(make_patient())
+    patient = make_patient(phone="+919800000002")
+    p_headers = auth_header(patient)
+    free = make_slot(doctor, start=time(9))
+    kept = make_slot(doctor, start=time(10), end=time(10, 30))
+    appt_id = _book(client, p_headers, kept.id).get_json()["appointment_id"]
+    sent_whatsapp.clear()
 
+    res = _set_active(client, manager_header, doctor, False)
+    assert res.status_code == 200
+    assert res.get_json()["data"]["is_active"] is False
+    assert res.get_json()["data"]["upcoming_appointments"] == 1   # manager is told what remains
+
+    # Patients: hidden from browsing, detail and availability; booking rejected.
     listed = [d["id"] for d in client.get("/patient/doctors", headers=p_headers).get_json()["data"]]
     assert listed == [other.id]
+    assert client.get(f"/patient/doctors/{doctor.id}", headers=p_headers).status_code == 404
     assert client.get(f"/patient/doctors/{doctor.id}/availability", headers=p_headers).status_code == 404
+    assert _book(client, auth_header(make_patient()), free.id).status_code == 404
+    # Manager booking on a patient's behalf is rejected too, with a clear reason.
+    res = client.post("/manager/appointments", json={"patient_id": make_patient().id, "slot_id": free.id},
+                      headers=manager_header)
+    assert res.status_code == 409 and "inactive" in res.get_json()["error"]
 
-    res = client.post("/auth/login", json={"email": "gone@example.com", "password": TEST_PASSWORD})
+    # Existing appointment and history untouched; nobody was messaged.
+    db.session.expire_all()
+    assert db.session.get(Appointment, appt_id).status == "scheduled"
+    assert db.session.get(AvailabilitySlot, free.id).status == "available"
+    assert db.session.get(User, doc_user.id) is not None
+    assert sent_whatsapp == []
+    mine = client.get("/appointments/my", headers=p_headers).get_json()["data"]
+    assert [a["appointment_id"] for a in mine] == [appt_id]
+
+    # Manager still sees the doctor (inactive) in their list.
+    rows = client.get("/manager/doctors", headers=manager_header).get_json()["data"]
+    assert {d["id"]: d["is_active"] for d in rows} == {doctor.id: False, other.id: True}
+
+
+def test_deactivated_doctor_locked_out(client, make_doctor, auth_header, manager_header):
+    doc_user, doctor = make_doctor(email="out@example.com")
+    token_before = auth_header(doc_user)
+    _set_active(client, manager_header, doctor, False)
+
+    res = client.post("/auth/login", json={"email": "out@example.com", "password": TEST_PASSWORD})
     assert res.status_code == 403
     assert res.get_json() == {"error": "This account has been deactivated"}
     # wrong password still looks like any other bad login
-    assert client.post("/auth/login", json={"email": "gone@example.com", "password": "x"}).status_code == 401
+    assert client.post("/auth/login", json={"email": "out@example.com", "password": "x"}).status_code == 401
+    # a token issued before deactivation stops working for the schedule too
+    assert client.get("/doctor/schedule/today", headers=token_before).status_code == 403
 
-    day = (clinic_today() + timedelta(days=5)).isoformat()
-    res = client.post("/doctor/availability", headers=auth_header(doc_user),
-                      json={"date": day, "start_time": "11:00", "end_time": "11:30"})
-    assert res.status_code == 403
 
-    assert client.delete("/doctor/account", headers=auth_header(doc_user)).status_code == 409
+def test_reactivation_restores_everything(client, make_patient, make_doctor, make_slot, auth_header,
+                                          manager_header):
+    _, doctor = make_doctor(email="back@example.com")
+    slot = make_slot(doctor)
+    _set_active(client, manager_header, doctor, False)
+    assert _set_active(client, manager_header, doctor, True).get_json()["data"]["is_active"] is True
 
+    p_headers = auth_header(make_patient())
+    assert [d["id"] for d in client.get("/patient/doctors", headers=p_headers).get_json()["data"]] == [doctor.id]
+    assert _book(client, p_headers, slot.id).status_code == 201
+    assert client.post("/auth/login", json={"email": "back@example.com", "password": TEST_PASSWORD,
+                                            "portal": "doctor"}).status_code == 200
+
+
+def test_status_toggle_validation(client, make_doctor, manager_header):
+    _, doctor = make_doctor()
+    for bad in ({}, {"is_active": "false"}, {"is_active": 0}, {"is_active": None}):
+        assert client.patch(f"/manager/doctors/{doctor.id}/status", json=bad,
+                            headers=manager_header).status_code == 400
+    assert client.patch("/manager/doctors/999/status", json={"is_active": False},
+                        headers=manager_header).status_code == 404
 
 def test_unknown_doctor_availability_404(client, make_patient, auth_header):
     assert client.get("/patient/doctors/999/availability",

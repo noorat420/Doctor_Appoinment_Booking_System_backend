@@ -1,4 +1,4 @@
-"""4.2 bulk endpoint + 4.3 matrix / toggle / block-day / delete.
+"""Manager slot management: bulk generate, weekly matrix, toggle, block-day, delete.
 
 Clock frozen at Saturday 2030-06-15 12:00 clinic time.
 """
@@ -23,10 +23,22 @@ def frozen_clock(monkeypatch):
 
 
 @pytest.fixture
-def doctor(make_doctor, auth_header):
-    """(doctor_model, headers)"""
-    user, doc = make_doctor()
-    return doc, auth_header(user)
+def doctor(make_doctor, manager_header):
+    """(doctor_model, manager headers) — the manager acts on this doctor's slots."""
+    _, doc = make_doctor()
+    return doc, manager_header
+
+
+def bulk_url(doc):
+    return f"/manager/doctors/{doc.id}/slots/bulk"
+
+
+def week_url(doc):
+    return f"/manager/doctors/{doc.id}/slots"
+
+
+def block_url(doc):
+    return f"/manager/doctors/{doc.id}/slots/block-day"
 
 
 @pytest.fixture
@@ -68,7 +80,7 @@ def slots_of(doc):
 
 def test_bulk_creates_week(client, doctor):
     doc, h = doctor
-    res = client.post("/doctor/slots/bulk", json=BULK, headers=h)
+    res = client.post(bulk_url(doc), json=BULK, headers=h)
     assert res.status_code == 201
     assert res.get_json() == {"message": "Created 70 slots", "created": 70, "skipped": 0,
                               "data": {"from": "2030-06-17", "to": "2030-06-21"}}
@@ -81,28 +93,28 @@ def test_bulk_defaults_to_mon_fri(client, doctor):
     doc, h = doctor
     body = {k: v for k, v in BULK.items() if k != "weekdays"}
     body.update(start_date="2030-06-17", end_date="2030-06-23")   # Mon..Sun
-    assert client.post("/doctor/slots/bulk", json=body, headers=h).get_json()["created"] == 70
+    assert client.post(bulk_url(doc), json=body, headers=h).get_json()["created"] == 70
 
 
 def test_bulk_without_break(client, doctor):
     doc, h = doctor
     body = {k: v for k, v in BULK.items() if not k.startswith("break")}
     body["break_start"] = ""          # blank counts as no break
-    assert client.post("/doctor/slots/bulk", json=body, headers=h).get_json()["created"] == 80
+    assert client.post(bulk_url(doc), json=body, headers=h).get_json()["created"] == 80
 
 
 def test_bulk_skips_overlapping_existing(client, doctor, slot):
     doc, h = doctor
     slot(doc, day=MON, start=time(9), end=time(9, 30))
     slot(doc, day=MON, start=time(10, 15), end=time(10, 45))     # overlaps 10:00 and 10:30
-    res = client.post("/doctor/slots/bulk", json=BULK, headers=h).get_json()
+    res = client.post(bulk_url(doc), json=BULK, headers=h).get_json()
     assert (res["created"], res["skipped"]) == (67, 3)
 
 
 def test_bulk_is_idempotent(client, doctor):
     doc, h = doctor
-    client.post("/doctor/slots/bulk", json=BULK, headers=h)
-    res = client.post("/doctor/slots/bulk", json=BULK, headers=h).get_json()
+    client.post(bulk_url(doc), json=BULK, headers=h)
+    res = client.post(bulk_url(doc), json=BULK, headers=h).get_json()
     assert (res["created"], res["skipped"]) == (0, 70)
     assert len(slots_of(doc)) == 70
 
@@ -111,13 +123,13 @@ def test_bulk_other_doctors_slots_do_not_block(client, doctor, make_doctor, slot
     doc, h = doctor
     _, other = make_doctor()
     slot(other, day=MON, start=time(9))
-    assert client.post("/doctor/slots/bulk", json=BULK, headers=h).get_json()["created"] == 70
+    assert client.post(bulk_url(doc), json=BULK, headers=h).get_json()["created"] == 70
 
 
 def test_bulk_ignores_client_sent_slot_list(client, doctor):
     doc, h = doctor
     body = {**BULK, "slots": [{"date": "2030-06-17", "start_time": "03:00", "end_time": "03:30"}]}
-    client.post("/doctor/slots/bulk", json=body, headers=h)
+    client.post(bulk_url(doc), json=body, headers=h)
     assert not any(r.start_time == time(3) for r in slots_of(doc))
 
 
@@ -137,7 +149,7 @@ def test_bulk_ignores_client_sent_slot_list(client, doctor):
 ])
 def test_bulk_validation(client, doctor, change, field):
     doc, h = doctor
-    res = client.post("/doctor/slots/bulk", json={**BULK, **change}, headers=h)
+    res = client.post(bulk_url(doc), json={**BULK, **change}, headers=h)
     assert res.status_code == 400
     assert field in res.get_json()["fields"]
     assert slots_of(doc) == []
@@ -147,7 +159,7 @@ def test_bulk_cap_1000(client, doctor):
     doc, h = doctor
     body = {**BULK, "end_date": "2030-08-31", "weekdays": list(range(7)), "interval_minutes": 15,
             "break_start": None, "break_end": None}
-    res = client.post("/doctor/slots/bulk", json=body, headers=h)
+    res = client.post(bulk_url(doc), json=body, headers=h)
     assert res.status_code == 400
     assert "1000" in res.get_json()["fields"]["end_date"]
 
@@ -156,19 +168,30 @@ def test_bulk_today_only_future_times(client, doctor):
     doc, h = doctor
     body = {**BULK, "start_date": "2030-06-15", "end_date": "2030-06-15", "weekdays": [5],
             "interval_minutes": 60, "break_start": None, "break_end": None}
-    assert client.post("/doctor/slots/bulk", json=body, headers=h).get_json()["created"] == 4
+    assert client.post(bulk_url(doc), json=body, headers=h).get_json()["created"] == 4
 
 
-def test_bulk_deactivated_doctor_403(client, doctor):
+def test_bulk_for_inactive_doctor_allowed_but_hidden_from_patients(client, doctor, make_patient, auth_header):
+    """Managers may prepare an inactive doctor's schedule; patients still can't see or book it."""
     doc, h = doctor
-    DoctorRepository.deactivate(doc)
+    DoctorRepository.set_active(doc, False)
     db.session.commit()
-    assert client.post("/doctor/slots/bulk", json=BULK, headers=h).status_code == 403
+    assert client.post(bulk_url(doc), json=BULK, headers=h).get_json()["created"] == 70
+    res = client.get(f"/patient/doctors/{doc.id}/availability", headers=auth_header(make_patient()))
+    assert res.status_code == 404
+
+
+def test_bulk_unknown_doctor_404(client, manager_header):
+    res = client.post("/manager/doctors/9999/slots/bulk", json=BULK, headers=manager_header)
+    assert res.status_code == 404
+    assert client.get("/manager/doctors/9999/slots", headers=manager_header).status_code == 404
+    assert client.post("/manager/doctors/9999/slots/block-day", json={"date": "2030-06-17"},
+                       headers=manager_header).status_code == 404
 
 
 def test_bulk_slots_visible_to_patients(client, doctor, make_patient, auth_header):
     doc, h = doctor
-    client.post("/doctor/slots/bulk", json=BULK, headers=h)
+    client.post(bulk_url(doc), json=BULK, headers=h)
     res = client.get(f"/patient/doctors/{doc.id}/availability", headers=auth_header(make_patient()))
     assert len(res.get_json()["data"]) == 70
 
@@ -186,7 +209,7 @@ def test_week_matrix(client, doctor, make_doctor, slot, book):
     slot(other, day=MON, start=time(12))                          # other doctor
     book(booked.id)
 
-    res = client.get("/doctor/slots", query_string={"week_start": "2030-06-17"}, headers=h)
+    res = client.get(week_url(doc), query_string={"week_start": "2030-06-17"}, headers=h)
     body = res.get_json()
     assert res.status_code == 200
     assert (body["week_start"], body["week_end"]) == ("2030-06-17", "2030-06-23")
@@ -206,26 +229,26 @@ def test_week_matrix_cancelled_history_has_no_patient(client, doctor, slot, book
     s = slot(doc)
     appt_id, ph = book(s.id)
     client.post(f"/appointments/{appt_id}/cancel", headers=ph)
-    data = client.get("/doctor/slots", query_string={"week_start": "2030-06-17"}, headers=h).get_json()["data"]
+    data = client.get(week_url(doc), query_string={"week_start": "2030-06-17"}, headers=h).get_json()["data"]
     assert data == [{"slot_id": s.id, "date": "2030-06-17", "start_time": "10:00",
                      "end_time": "10:30", "status": "available"}]
 
 
 def test_week_defaults_to_current_monday(client, doctor):
-    _, h = doctor
-    body = client.get("/doctor/slots", headers=h).get_json()
+    doc, h = doctor
+    body = client.get(week_url(doc), headers=h).get_json()
     assert body["week_start"] == "2030-06-10"     # Monday of the week containing Sat 15th
 
 
 def test_week_bad_date_400(client, doctor):
-    _, h = doctor
-    assert client.get("/doctor/slots", query_string={"week_start": "nope"}, headers=h).status_code == 400
+    doc, h = doctor
+    assert client.get(week_url(doc), query_string={"week_start": "nope"}, headers=h).status_code == 400
 
 
 # ======================= 4.3 toggle =======================
 
 def _patch(client, h, slot_id, status):
-    return client.patch(f"/doctor/slots/{slot_id}", json={"status": status}, headers=h)
+    return client.patch(f"/manager/slots/{slot_id}", json={"status": status}, headers=h)
 
 
 def test_toggle_available_blocked(client, doctor, slot, make_patient, auth_header):
@@ -258,13 +281,14 @@ def test_toggle_rules(client, doctor, make_doctor, slot):
     past = slot(doc, day=TODAY, start=time(11))
     mine = slot(doc)
 
-    assert _patch(client, h, theirs.id, "blocked").status_code == 403
+    assert _patch(client, h, theirs.id, "blocked").status_code == 200   # any doctor's slot
     assert _patch(client, h, 9999, "blocked").status_code == 404
     assert _patch(client, h, past.id, "blocked").status_code == 400
     assert _patch(client, h, mine.id, "booked").status_code == 400
-    assert client.patch(f"/doctor/slots/{mine.id}", json={}, headers=h).status_code == 400
+    assert client.patch(f"/manager/slots/{mine.id}", json={}, headers=h).status_code == 400
     db.session.expire_all()
-    assert db.session.get(AvailabilitySlot, theirs.id).status == "available"
+    assert db.session.get(AvailabilitySlot, theirs.id).status == "blocked"
+    assert db.session.get(AvailabilitySlot, mine.id).status == "available"
 
 
 # ======================= 4.3 block day =======================
@@ -278,7 +302,7 @@ def test_block_day(client, doctor, slot, book):
     other_day = slot(doc, day=MON + timedelta(days=1))
     book(d.id)
 
-    res = client.post("/doctor/slots/block-day", json={"date": "2030-06-17"}, headers=h)
+    res = client.post(block_url(doc), json={"date": "2030-06-17"}, headers=h)
     assert res.status_code == 200
     assert res.get_json() == {"blocked": 2, "skipped_booked": 1, "date": "2030-06-17"}
     db.session.expire_all()
@@ -290,7 +314,7 @@ def test_block_today_only_future_slots(client, doctor, slot):
     doc, h = doctor
     earlier = slot(doc, day=TODAY, start=time(11))
     later = slot(doc, day=TODAY, start=time(15))
-    res = client.post("/doctor/slots/block-day", json={"date": TODAY.isoformat()}, headers=h)
+    res = client.post(block_url(doc), json={"date": TODAY.isoformat()}, headers=h)
     assert res.get_json()["blocked"] == 1
     db.session.expire_all()
     assert db.session.get(AvailabilitySlot, earlier.id).status == "available"
@@ -298,24 +322,22 @@ def test_block_today_only_future_slots(client, doctor, slot):
 
 
 def test_block_day_validation(client, doctor):
-    _, h = doctor
-    assert client.post("/doctor/slots/block-day", json={"date": "2030-06-14"}, headers=h).status_code == 400
-    assert client.post("/doctor/slots/block-day", json={}, headers=h).status_code == 400
+    doc, h = doctor
+    assert client.post(block_url(doc), json={"date": "2030-06-14"}, headers=h).status_code == 400
+    assert client.post(block_url(doc), json={}, headers=h).status_code == 400
 
 
 # ======================= 4.3 delete =======================
 
-def test_delete_slot(client, doctor, make_doctor, slot, book):
+def test_delete_slot(client, doctor, slot, book):
     doc, h = doctor
-    _, other = make_doctor()
-    fresh, theirs, used = slot(doc, start=time(9)), slot(other), slot(doc, start=time(10))
+    fresh, used = slot(doc, start=time(9)), slot(doc, start=time(10))
     appt_id, ph = book(used.id)
     client.post(f"/appointments/{appt_id}/cancel", headers=ph)       # history only
 
-    assert client.delete(f"/doctor/slots/{theirs.id}", headers=h).status_code == 403
-    assert client.delete(f"/doctor/slots/{used.id}", headers=h).status_code == 409
-    assert client.delete(f"/doctor/slots/{fresh.id}", headers=h).status_code == 200
-    assert client.delete(f"/doctor/slots/{fresh.id}", headers=h).status_code == 404
+    assert client.delete(f"/manager/slots/{used.id}", headers=h).status_code == 409
+    assert client.delete(f"/manager/slots/{fresh.id}", headers=h).status_code == 200
+    assert client.delete(f"/manager/slots/{fresh.id}", headers=h).status_code == 404
     db.session.expire_all()
     assert db.session.get(AvailabilitySlot, fresh.id) is None
     assert db.session.get(AvailabilitySlot, used.id) is not None

@@ -4,6 +4,7 @@ from flask import Flask
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+from cli import register_cli
 from config import validate_config
 from extensions import create_limiter, init_extensions
 from routes import register_routes
@@ -45,4 +46,5 @@ def create_app(config_overrides: dict | None = None) -> Flask:
     register_routes(app, create_limiter(app))
     register_validation_handler(app)
     register_error_handlers(app)
+    register_cli(app)
     return app

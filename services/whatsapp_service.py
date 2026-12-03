@@ -2,10 +2,10 @@
 
 Rules:
   - Only the PATIENT is messaged (booking confirmation + cancellation). Doctors are never
-    messaged; they see bookings/cancellations in the doctor portal.
+    messaged; they see today's schedule in the doctor portal.
   - WhatsApp only, no SMS fallback. If the patient can't be reached (no number, not on
     WhatsApp, Twilio error, not configured) the appointment's `whatsapp_status` says so and
-    the doctor portal flags it so clinic staff can phone the patient.
+    the manager portal flags it so clinic staff can phone the patient.
   - Never raises: a notification problem must not break a booking or cancellation.
 
 Delivery results arrive later on POST /webhooks/twilio/status (see apply_status_callback).
@@ -84,10 +84,10 @@ def build_body(kind: str, appt: Appointment) -> str:
             f"Time: {d['start']} - {d['end']}\n\n"
             "Please arrive 10 minutes early. - DocAppointment"
         )
-    by_doctor = appt.cancelled_by == "doctor"
+    by_clinic = appt.cancelled_by in ("manager", "doctor")  # 'doctor' = legacy rows
     return (
         f"Hi {d['patient']}, your appointment with Dr. {d['doctor']} on {d['date']} "
-        f"at {d['start']} has been cancelled{' by the clinic' if by_doctor else ''}.\n\n"
+        f"at {d['start']} has been cancelled{' by the clinic' if by_clinic else ''}.\n\n"
         "You can book a new time in the DocAppointment app."
     )
 

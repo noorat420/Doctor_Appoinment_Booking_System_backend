@@ -1,9 +1,9 @@
-"""Task 1.2 — portal-aware login, no user enumeration, doctor register endpoint."""
+"""Portal-aware login for patient / doctor / manager, no user enumeration, no staff self-signup."""
 import pytest
 
 from models.doctor import Doctor
 from models.user import User
-from tests.conftest import TEST_INVITE_CODE, TEST_PASSWORD
+from tests.conftest import TEST_PASSWORD
 
 
 def _login(client, email, password=TEST_PASSWORD, **extra):
@@ -39,12 +39,14 @@ def test_login_without_portal_still_works_for_both_roles(client, make_patient, m
     assert _login(client, "d@example.com").status_code == 200
 
 
-@pytest.mark.parametrize("role", ["patient", "doctor"])
-def test_login_matching_portal(client, make_patient, make_doctor, role):
+@pytest.mark.parametrize("role", ["patient", "doctor", "manager"])
+def test_login_matching_portal(client, make_patient, make_doctor, make_manager, role):
     if role == "patient":
         user = make_patient(name="Pat", email="pat@example.com")
-    else:
+    elif role == "doctor":
         user, _ = make_doctor(name="Doc", email="doc@example.com")
+    else:
+        user = make_manager(name="Mia Manager", email="mgr@example.com")
     res = _login(client, user.email, portal=role)
     assert res.status_code == 200
     body = res.get_json()
@@ -78,39 +80,49 @@ def test_invalid_portal_value_400(client, make_patient):
     assert _login(client, "p3@example.com", portal="admin").status_code == 400
 
 
-# ---------- doctor registration ----------
+@pytest.mark.parametrize("role,portal", [
+    ("manager", "patient"), ("manager", "doctor"),
+    ("patient", "manager"), ("doctor", "manager"),
+])
+def test_cross_portal_logins_forbidden(client, make_patient, make_doctor, make_manager, role, portal):
+    user = {"patient": make_patient, "manager": make_manager}.get(role, lambda: make_doctor()[0])()
+    res = _login(client, user.email, portal=portal)
+    assert res.status_code == 403
+    assert res.get_json() == {"error": "This account cannot sign in here"}
 
-DOC = {"name": "Dr New", "email": "new.doc@example.com", "password": TEST_PASSWORD}
+
+def test_me_for_manager(client, make_manager, auth_header):
+    m = make_manager(email="me.mgr@example.com")
+    body = client.get("/auth/me", headers=auth_header(m)).get_json()
+    assert (body["role"], body["email"]) == ("manager", "me.mgr@example.com")
 
 
-def test_register_doctor_endpoint_creates_doctor_profile(app, client):
-    res = client.post("/auth/register/doctor", json={**DOC, "invitation_code": TEST_INVITE_CODE})
+# ---------- staff accounts ----------
+
+DOC = {"name": "Dr New", "email": "new.doc@example.com", "password": TEST_PASSWORD,
+       "designation": "MD", "specialization": "Cardiologist"}
+
+
+def test_doctor_self_registration_removed(client):
+    assert client.post("/auth/register/doctor", json=DOC).status_code == 404
+    assert client.post("/auth/register", json={**DOC, "role": "doctor", "phone": "9876543210"}).status_code == 403
+    assert User.query.filter_by(email=DOC["email"]).count() == 0
+
+
+def test_manager_created_doctor_can_login_on_doctor_portal_only(client, manager_header):
+    res = client.post("/manager/doctors", json=DOC, headers=manager_header)
     assert res.status_code == 201
     user = User.query.filter_by(email=DOC["email"]).one()
     assert user.role == "doctor"
     assert Doctor.query.filter_by(user_id=user.id).count() == 1
-
-
-def test_register_doctor_endpoint_requires_code(client):
-    assert client.post("/auth/register/doctor", json=DOC).status_code == 400
-    res = client.post("/auth/register/doctor", json={**DOC, "invitation_code": "wrong"})
-    assert res.status_code == 403
-    assert User.query.filter_by(email=DOC["email"]).count() == 0
-
-
-def test_register_doctor_endpoint_ignores_role_field(app, client):
-    client.post("/auth/register/doctor",
-                json={**DOC, "role": "patient", "invitation_code": TEST_INVITE_CODE})
-    assert User.query.filter_by(email=DOC["email"]).one().role == "doctor"
-
-
-def test_register_doctor_duplicate_email_409(client, make_patient):
-    make_patient(email=DOC["email"])
-    res = client.post("/auth/register/doctor", json={**DOC, "invitation_code": TEST_INVITE_CODE})
-    assert res.status_code == 409
-
-
-def test_new_doctor_can_login_on_doctor_portal(client):
-    client.post("/auth/register/doctor", json={**DOC, "invitation_code": TEST_INVITE_CODE})
     assert _login(client, DOC["email"], portal="doctor").status_code == 200
     assert _login(client, DOC["email"], portal="patient").status_code == 403
+    assert _login(client, DOC["email"], portal="manager").status_code == 403
+
+
+def test_deactivated_doctor_cannot_login(client, make_doctor, manager_header):
+    user, doctor = make_doctor(email="off@example.com")
+    client.patch(f"/manager/doctors/{doctor.id}/status", json={"is_active": False}, headers=manager_header)
+    res = _login(client, "off@example.com", portal="doctor")
+    assert res.status_code == 403
+    assert res.get_json() == {"error": "This account has been deactivated"}

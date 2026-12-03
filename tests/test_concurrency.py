@@ -1,4 +1,4 @@
-"""3.3 Real concurrency against Postgres (SQLite ignores SELECT ... FOR UPDATE).
+"""Real concurrency against Postgres (SQLite ignores SELECT ... FOR UPDATE).
 
 Skipped unless TEST_DATABASE_URL points at Postgres, e.g.:
   docker run -d --rm --name docappt-pg-test -e POSTGRES_PASSWORD=test \
@@ -113,7 +113,7 @@ def test_one_patient_many_slots_same_time_exactly_one_wins(pg_app):
 
     assert Counter(codes) == {201: 1, 409: 9}, codes
     db.session.expire_all()
-    assert Appointment.query.filter_by(patient_id=patient.id, status="booked").count() == 1
+    assert Appointment.query.filter_by(patient_id=patient.id, status="scheduled").count() == 1
 
 
 def test_concurrent_cancels_exactly_one_succeeds(pg_app):
@@ -146,9 +146,9 @@ def _next_week_range():
 
 def test_parallel_identical_bulk_requests_create_slots_once(pg_app):
     from models.availability import AvailabilitySlot
-    doc_user, doctor = _doctor(1)
+    _, doctor = _doctor(1)
     body = {**BULK_WEEK, **_next_week_range()}
-    h = _headers(doc_user)
+    h = _headers(_user("manager", 1))
     results = []
 
     barrier = threading.Barrier(8)
@@ -156,7 +156,7 @@ def test_parallel_identical_bulk_requests_create_slots_once(pg_app):
     def worker():
         client = pg_app.test_client()
         barrier.wait()
-        res = client.post("/doctor/slots/bulk", json=body, headers=h)
+        res = client.post(f"/manager/doctors/{doctor.id}/slots/bulk", json=body, headers=h)
         results.append((res.status_code, res.get_json().get("created")))
 
     threads = [threading.Thread(target=worker) for _ in range(8)]
@@ -171,22 +171,41 @@ def test_parallel_identical_bulk_requests_create_slots_once(pg_app):
     assert AvailabilitySlot.query.filter_by(doctor_id=doctor.id).count() == 70
 
 
-def test_bulk_racing_deactivation_leaves_no_open_slots(pg_app):
-    from models.availability import AvailabilitySlot
-    doc_user, doctor = _doctor(1)
-    h = _headers(doc_user)
-    body = {**BULK_WEEK, **_next_week_range()}
+def test_bookings_racing_deactivation(pg_app):
+    """Bookings take the doctor row FOR SHARE, deactivation FOR UPDATE: every booking either
+    finishes before the deactivation (201) or sees the doctor inactive (404). No deadlocks,
+    no 500s, and nothing can be booked afterwards."""
+    _, doctor = _doctor(1)
+    slots = [_slot(doctor, start=time(9 + i // 2, 30 * (i % 2)), end=time(9 + i // 2, 30 * (i % 2) + 29))
+             for i in range(10)]
+    patients = [_user("patient", i) for i in range(10)]
+    manager = _headers(_user("manager", 1))
 
-    codes = _run_parallel(pg_app, [
-        ("POST", "/doctor/slots/bulk", h, body),
-        ("DELETE", "/doctor/account", h, None),
-    ])
+    requests = [("POST", "/appointments", _headers(p), {"slot_id": s.id}) for p, s in zip(patients, slots)]
+    requests.append(("PATCH", f"/manager/doctors/{doctor.id}/status", manager, {"is_active": False}))
+    codes = _run_parallel(pg_app, requests)
 
-    assert codes[1] == 200
-    assert codes[0] in (201, 403), codes
+    assert codes[-1] == 200, codes
+    assert set(codes[:-1]) <= {201, 404}, codes
     db.session.expire_all()
-    assert AvailabilitySlot.query.filter_by(doctor_id=doctor.id, status="available").count() == 0
+    assert Appointment.query.filter_by(doctor_id=doctor.id).count() == codes.count(201)
+    late = pg_app.test_client().post("/appointments", json={"slot_id": slots[0].id},
+                                     headers=_headers(_user("patient", 99)))
+    assert late.status_code in (404, 409)
 
+
+def test_patient_and_manager_race_for_same_slot(pg_app):
+    _, doctor = _doctor(1)
+    slot = _slot(doctor)
+    a, b = _user("patient", 1), _user("patient", 2)
+    manager = _headers(_user("manager", 1))
+    codes = _run_parallel(pg_app, [
+        ("POST", "/appointments", _headers(a), {"slot_id": slot.id}),
+        ("POST", "/manager/appointments", manager, {"patient_id": b.id, "slot_id": slot.id}),
+    ] * 5)
+    assert Counter(codes) == {201: 1, 409: 9}, codes
+    db.session.expire_all()
+    assert Appointment.query.filter_by(slot_id=slot.id, status="scheduled").count() == 1
 
 def test_rebook_race_after_cancel(pg_app):
     """After a cancel, many patients race for the reopened slot: one wins, history kept."""
@@ -206,4 +225,4 @@ def test_rebook_race_after_cancel(pg_app):
     assert Counter(codes) == {201: 1, 409: len(patients) - 1}, codes
     db.session.expire_all()
     statuses = Counter(a.status for a in Appointment.query.filter_by(slot_id=slot.id))
-    assert statuses == {"cancelled": 1, "booked": 1}
+    assert statuses == {"cancelled": 1, "scheduled": 1}

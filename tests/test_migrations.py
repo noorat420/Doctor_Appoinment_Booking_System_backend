@@ -18,7 +18,7 @@ from factory import create_app
 
 MIGRATIONS = str(Path(__file__).resolve().parent.parent / "migrations")
 BASE_REV = "1e00cca91a97"
-HEAD_REV = "2a4_timestamps_tz"
+HEAD_REV = "2b1_manager_role"
 
 BACKENDS = ["sqlite"]
 if (os.getenv("TEST_DATABASE_URL") or "").startswith("postgresql"):
@@ -100,11 +100,26 @@ def test_upgrade_backfills_and_downgrade_restores(mig_app):
     with pytest.raises(sa.exc.IntegrityError):
         _exec("UPDATE availability_slots SET status = 'nope' WHERE id = 1")
 
-    # 2.2 partial index: history allowed, only one active booking per slot
-    _insert_appt(10, 4, "booked")              # slot 4 already has a cancelled row
-    _insert_appt(11, 4, "cancelled")
+    # 2b1: legacy 'booked' -> 'scheduled'; new CHECKs on status / role
+    assert dict(_rows("SELECT id, status FROM appointments ORDER BY id")) == {
+        1: "scheduled", 2: "scheduled", 3: "cancelled"}
     with pytest.raises(sa.exc.IntegrityError):
-        _insert_appt(12, 4, "booked")
+        _insert_appt(20, 1, "booked")
+    with pytest.raises(sa.exc.IntegrityError):
+        _exec("INSERT INTO users (name, email, password_hash, role) VALUES ('X', 'x@x.com', 'h', 'admin')")
+    _exec("INSERT INTO users (name, email, password_hash, role) VALUES ('M', 'm@x.com', 'h', 'manager')")
+
+    # partial index: history allowed, only one active (scheduled) booking per slot
+    _insert_appt(10, 4, "scheduled")           # slot 4 already has a cancelled row
+    _insert_appt(11, 4, "cancelled")
+    _insert_appt(15, 4, "completed")
+    with pytest.raises(sa.exc.IntegrityError):
+        _insert_appt(12, 4, "scheduled")
+    _exec("DELETE FROM appointments WHERE id = 15")
+
+    downgrade(MIGRATIONS, "2a5_whatsapp")
+    assert dict(_rows("SELECT id, status FROM appointments WHERE id IN (1, 3, 10)")) == {
+        1: "booked", 3: "cancelled", 10: "booked"}
 
     downgrade(MIGRATIONS, BASE_REV)
     flags = {r[0]: bool(r[1]) for r in _rows("SELECT id, is_booked FROM availability_slots")}

@@ -18,22 +18,23 @@ FUTURE = date(2099, 1, 5)
 
 
 @pytest.fixture
-def booked(client, make_patient, make_doctor, auth_header):
-    """Book one appointment; returns (appointment_id, patient_headers, doctor_headers)."""
+def booked(client, make_patient, make_doctor, auth_header, manager_header):
+    """Book one appointment; returns (booking response, patient_headers, manager_headers)."""
     def _book(phone="+919876543210", start=time(9)):
-        doc_user, doctor = make_doctor(name="Asha Rao", specialization="Cardiology")
+        _, doctor = make_doctor(name="Asha Rao", specialization="Cardiology")
         patient = make_patient(name="Ravi Kumar", phone=phone)
         slot = AvailabilityRepository.create(doctor_id=doctor.id, slot_date=FUTURE, start_time=start,
                                              end_time=(start.replace(minute=30)))
         ph = auth_header(patient)
         res = client.post("/appointments", json={"slot_id": slot.id}, headers=ph)
         assert res.status_code == 201
-        return res.get_json(), ph, auth_header(doc_user)
+        return res.get_json(), ph, manager_header
     return _book
 
 
-def _doctor_view(client, doctor_headers):
-    return client.get("/appointments/doctor", headers=doctor_headers).get_json()["data"][0]
+def _clinic_view(client, manager_headers):
+    """The manager portal is where clinic staff see "patient not messaged — call them"."""
+    return client.get("/manager/appointments", headers=manager_headers).get_json()["data"][0]
 
 
 def _sign(params: dict, url=CALLBACK_URL, token=TWILIO_TEST_CONFIG["TWILIO_AUTH_TOKEN"]) -> str:
@@ -59,7 +60,7 @@ def test_booking_sends_confirmation_to_patient_only(booked, sent_whatsapp, clien
     assert "confirmed" in msg["Body"] and "Dr. Asha Rao (Cardiology)" in msg["Body"]
     assert "9:00 AM - 9:30 AM" in msg["Body"]
 
-    view = _doctor_view(client, dh)
+    view = _clinic_view(client, dh)
     assert view["patient_phone"] == "+919876543210"
     assert view["whatsapp"] == {"kind": "confirmation", "status": "queued", "error_code": None,
                                 "needs_call": False}
@@ -69,14 +70,14 @@ def test_patient_without_number_is_flagged_for_a_call(booked, sent_whatsapp, cli
     body, _, dh = booked(phone=None)
     assert body["whatsapp_status"] == "no_number"
     assert sent_whatsapp == []
-    assert _doctor_view(client, dh)["whatsapp"]["needs_call"] is True
+    assert _clinic_view(client, dh)["whatsapp"]["needs_call"] is True
 
 
 def test_twilio_rejection_is_flagged(booked, sent_whatsapp, client):
     sent_whatsapp.reply = (400, {"code": 21211, "message": "Invalid 'To' Phone Number"})
     body, _, dh = booked()
     assert body["whatsapp_status"] == "failed"
-    w = _doctor_view(client, dh)["whatsapp"]
+    w = _clinic_view(client, dh)["whatsapp"]
     assert (w["status"], w["error_code"], w["needs_call"]) == ("failed", "21211", True)
 
 
@@ -85,7 +86,7 @@ def test_not_configured_logs_instead_of_sending(app, booked, sent_whatsapp, clie
     body, _, dh = booked()
     assert body["whatsapp_status"] == "not_configured"
     assert sent_whatsapp == []
-    assert _doctor_view(client, dh)["whatsapp"]["needs_call"] is True
+    assert _clinic_view(client, dh)["whatsapp"]["needs_call"] is True
 
 
 def test_approved_template_used_when_configured(app, booked, sent_whatsapp):
@@ -97,13 +98,13 @@ def test_approved_template_used_when_configured(app, booked, sent_whatsapp):
         "1": "Ravi Kumar", "2": "Dr. Asha Rao", "3": FUTURE.strftime("%a, %d %b %Y"), "4": "9:00 AM - 9:30 AM"}
 
 
-def test_doctor_cancel_messages_patient_not_doctor(booked, sent_whatsapp, client):
+def test_manager_cancel_messages_patient_not_doctor(booked, sent_whatsapp, client):
     body, _, dh = booked()
     sent_whatsapp.clear()
-    assert client.post(f"/appointments/{body['appointment_id']}/cancel", headers=dh).status_code == 200
+    assert client.post(f"/manager/appointments/{body['appointment_id']}/cancel", headers=dh).status_code == 200
     assert [m["To"] for m in sent_whatsapp] == ["whatsapp:+919876543210"]
     assert "cancelled by the clinic" in sent_whatsapp[0]["Body"]
-    assert _doctor_view(client, dh)["whatsapp"]["kind"] == "cancellation"
+    assert _clinic_view(client, dh)["whatsapp"]["kind"] == "cancellation"
 
 
 # ---------------------------------------------------------------- status webhook
@@ -117,7 +118,7 @@ def test_callback_not_on_whatsapp_flags_call(booked, client):
     body, _, dh = booked()
     params = {"MessageSid": _sid(body["appointment_id"]), "MessageStatus": "undelivered", "ErrorCode": "63003"}
     assert _callback(client, params).status_code == 204
-    w = _doctor_view(client, dh)["whatsapp"]
+    w = _clinic_view(client, dh)["whatsapp"]
     assert (w["status"], w["error_code"], w["needs_call"]) == ("failed", "63003", True)
 
 
@@ -126,7 +127,7 @@ def test_callback_statuses_never_go_backwards(booked, client):
     sid = _sid(body["appointment_id"])
     for status in ("delivered", "sent", "read", "delivered"):
         assert _callback(client, {"MessageSid": sid, "MessageStatus": status}).status_code == 204
-    assert _doctor_view(client, dh)["whatsapp"]["status"] == "read"
+    assert _clinic_view(client, dh)["whatsapp"]["status"] == "read"
 
 
 def test_callback_rejects_bad_or_missing_signature(booked, client):
@@ -135,7 +136,7 @@ def test_callback_rejects_bad_or_missing_signature(booked, client):
     assert _callback(client, params, signature="forged").status_code == 403
     assert _callback(client, params, signature="").status_code == 403
     assert _callback(client, params, signature=_sign(params, token="wrong")).status_code == 403
-    assert _doctor_view(client, dh)["whatsapp"]["status"] == "queued"
+    assert _clinic_view(client, dh)["whatsapp"]["status"] == "queued"
 
 
 def test_callback_unknown_sid_is_acknowledged(client):
