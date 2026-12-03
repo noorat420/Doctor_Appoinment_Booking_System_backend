@@ -1,0 +1,35 @@
+# Render Blueprint: Dashboard > New > Blueprint > pick this repo.
+# Secrets are marked `sync: false`: Render asks for their values when the Blueprint is created.
+services:
+  - type: web
+    name: docappointment-api
+    runtime: python
+    plan: free
+    region: virginia           # same region as the Neon DB (us-east-1): every query is a round trip
+    branch: appoinment_system_backend
+    buildCommand: pip install -r requirements.txt
+    # Free plan has no pre-deploy step, so migrations run at startup (no-op when up to date).
+    # One worker: the rate limiter's memory storage is per process.
+    startCommand: >-
+      flask --app app db upgrade &&
+      gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 60
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.7
+      - key: SECRET_KEY
+        generateValue: true
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false            # Neon connection string (postgresql://…?sslmode=require)
+      - key: CORS_ORIGINS
+        sync: false            # the Vercel URL(s), comma-separated, no trailing slash
+      - key: CLINIC_TIMEZONE
+        value: Asia/Kolkata
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_WHATSAPP_FROM
+        sync: false

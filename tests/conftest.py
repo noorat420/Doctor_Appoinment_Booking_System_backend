@@ -10,7 +10,6 @@ from repositories.user_repository import UserRepository
 from utils.security import hash_password
 
 TEST_PASSWORD = "Password123!"
-TEST_INVITE_CODE = "TEST-INVITE"
 
 _counter = itertools.count(1)
 
@@ -29,7 +28,6 @@ def app():
         "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
         "JWT_SECRET_KEY": "test-jwt-secret-key-that-is-at-least-32-bytes",
         "SECRET_KEY": "test-secret",
-        "DOCTOR_INVITATION_CODE": TEST_INVITE_CODE,
         **TWILIO_TEST_CONFIG,
         "RATELIMIT_ENABLED": False,  # tests/test_validation.py turns it on where it's tested
     })
@@ -95,6 +93,21 @@ def make_doctor(app):
                                          specialization=specialization)
         return user, doctor
     return _make
+
+
+@pytest.fixture
+def make_manager(app):
+    def _make(name="Clinic Manager", email=None, password=TEST_PASSWORD):
+        email = email or f"manager{next(_counter)}@example.com"
+        return UserRepository.create(name=name, email=email,
+                                     password_hash=hash_password(password), role="manager")
+    return _make
+
+
+@pytest.fixture
+def manager_header(make_manager, auth_header):
+    """Authorization header for a fresh manager."""
+    return auth_header(make_manager())
 
 
 @pytest.fixture

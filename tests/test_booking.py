@@ -118,7 +118,7 @@ def test_book_booked_slot_409(client, patient, make_doctor, slot):
 def test_book_inactive_doctor_404(client, patient, make_doctor, slot):
     _, doctor = make_doctor()
     s = slot(doctor)
-    DoctorRepository.deactivate(doctor)
+    DoctorRepository.set_active(doctor, False)
     db.session.commit()
     assert book(client, patient()[1], s.id).status_code == 404
 
@@ -164,7 +164,7 @@ def test_whatsapp_failure_does_not_block_booking(client, patient, make_doctor, s
     res = book(client, patient()[1], s.id)
     assert res.status_code == 201
     assert res.get_json()["whatsapp_status"] == "error"
-    appt = Appointment.query.filter_by(slot_id=s.id, status="booked").one()
+    appt = Appointment.query.filter_by(slot_id=s.id, status="scheduled").one()
     assert appt.whatsapp_status == "error"
 
 
@@ -206,19 +206,49 @@ def test_cancel_future_reopens_slot(client, patient, make_doctor, slot, sent_wha
     assert appt.whatsapp_kind == "cancellation"
 
 
-def test_cancel_past_appointment_keeps_slot_booked(client, patient, make_doctor, slot):
+def _seed_appointment(doctor, user, s):
+    AvailabilityRepository.mark_as_booked(s)
+    appt = Appointment(doctor_id=doctor.id, patient_id=user.id, slot_id=s.id, status="scheduled",
+                       booked_by="patient")
+    db.session.add(appt)
+    db.session.commit()
+    return appt
+
+
+def test_past_appointment_cannot_be_cancelled(client, patient, make_doctor, slot, manager_header):
+    """Ended appointments are completed history: neither patient nor manager can cancel."""
     _, doctor = make_doctor()
     s = slot(doctor, day=TODAY - timedelta(days=2))
     user, h = patient()
-    AvailabilityRepository.mark_as_booked(s)
-    appt = Appointment(doctor_id=doctor.id, patient_id=user.id, slot_id=s.id, status="booked")
-    db.session.add(appt)
-    db.session.commit()
+    appt = _seed_appointment(doctor, user, s)
 
-    assert client.post(f"/appointments/{appt.id}/cancel", headers=h).status_code == 200
+    for url, headers in ((f"/appointments/{appt.id}/cancel", h),
+                         (f"/manager/appointments/{appt.id}/cancel", manager_header)):
+        res = client.post(url, headers=headers)
+        assert res.status_code == 409
+        assert res.get_json() == {"error": "Appointment already completed"}
     db.session.expire_all()
     assert db.session.get(AvailabilitySlot, s.id).status == "booked"
-    assert db.session.get(Appointment, appt.id).status == "cancelled"
+    assert db.session.get(Appointment, appt.id).status == "scheduled"
+
+
+def test_in_progress_appointment_patient_cannot_cancel_manager_can(client, patient, make_doctor, slot,
+                                                                     manager_header):
+    """Started but not ended (11:45-12:15 at 12:00): too late for the patient; the manager can
+    still cancel, and the slot is NOT reopened because it can no longer be booked."""
+    _, doctor = make_doctor()
+    s = slot(doctor, day=TODAY, start=time(11, 45))
+    user, h = patient()
+    appt = _seed_appointment(doctor, user, s)
+
+    res = client.post(f"/appointments/{appt.id}/cancel", headers=h)
+    assert res.status_code == 400
+    res = client.post(f"/manager/appointments/{appt.id}/cancel", headers=manager_header)
+    assert res.status_code == 200 and res.get_json()["slot_reopened"] is False
+    db.session.expire_all()
+    a = db.session.get(Appointment, appt.id)
+    assert (a.status, a.cancelled_by) == ("cancelled", "manager")
+    assert db.session.get(AvailabilitySlot, s.id).status == "booked"
 
 
 def test_cancel_twice_409(client, patient, make_doctor, slot):
@@ -231,16 +261,16 @@ def test_cancel_twice_409(client, patient, make_doctor, slot):
 
 
 def test_cancel_ownership(client, patient, make_doctor, slot, auth_header):
-    _, doctor = make_doctor()
-    other_doc_user, _ = make_doctor()
+    doc_user, doctor = make_doctor()
     s = slot(doctor)
     _, owner = patient()
     appt_id = book(client, owner, s.id).get_json()["appointment_id"]
 
     assert client.post(f"/appointments/{appt_id}/cancel", headers=patient()[1]).status_code == 403
-    assert client.post(f"/appointments/{appt_id}/cancel",
-                       headers=auth_header(other_doc_user)).status_code == 403
-    assert db.session.get(Appointment, appt_id).status == "booked"
+    # Even the appointment's own doctor can't cancel: that is the manager's job.
+    for url in (f"/appointments/{appt_id}/cancel", f"/manager/appointments/{appt_id}/cancel"):
+        assert client.post(url, headers=auth_header(doc_user)).status_code == 403
+    assert db.session.get(Appointment, appt_id).status == "scheduled"
 
 
 def test_cancel_whatsapp_failure_does_not_block(client, patient, make_doctor, slot, monkeypatch):
@@ -351,6 +381,7 @@ def test_get_single_doctor(client, patient, make_doctor):
     assert res.status_code == 200
     assert res.get_json()["data"] == {
         "id": doc.id, "name": "Asha Rao", "designation": doc.designation, "specialization": "Cardiology",
+        "qualifications": None, "about": None,
     }
     assert client.get("/patient/doctors/9999", headers=h).status_code == 404
 

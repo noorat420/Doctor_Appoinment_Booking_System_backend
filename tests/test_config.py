@@ -8,7 +8,6 @@ from factory import create_app
 PROD_ENV = {
     "SECRET_KEY": "real-secret",
     "JWT_SECRET_KEY": "real-jwt-secret-that-is-long-enough-123",
-    "DOCTOR_INVITATION_CODE": "real-invite",
     "DATABASE_URL": "sqlite:///:memory:",
 }
 

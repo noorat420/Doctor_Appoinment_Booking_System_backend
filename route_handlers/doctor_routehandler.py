@@ -1,104 +1,85 @@
-# Doctor Controller - Business logic for doctor operations
-from flask import current_app
+# Doctor Controller - read-only access to the doctor's own schedule.
+#
+# Doctors can see today and the next SCHEDULE_HORIZON_DAYS days, but can't edit slots,
+# cancel/reschedule or change their account; the manager does all of that. Keep this
+# controller read-only.
+from datetime import timedelta
 
 from repositories.appointment_repository import AppointmentRepository
-from repositories.availability_repository import AvailabilityRepository
 from repositories.doctor_repository import DoctorRepository
-from repositories.user_repository import UserRepository
-from services.whatsapp_service import notify_patient
-from utils.catalog import DESIGNATIONS, SPECIALIZATIONS
-from utils.timeutils import clinic_today, is_slot_in_future
-from utils.validation import ValidationError, parse_choice
+from utils.appointment_status import effective_status
+from utils.timeutils import clinic_now
+from utils.validation import ValidationError, parse_date
+
+SCHEDULE_HORIZON_DAYS = 30  # today + 30 days ahead
+
+
+def _active_doctor(user_id: int):
+    """(doctor, None) or (None, error response)."""
+    doctor = DoctorRepository.get_by_user_id(user_id)
+    if not doctor:
+        return None, ({"error": "Doctor profile not found"}, 404)
+    if not doctor.is_active:
+        # Token issued before a manager deactivated the account.
+        return None, ({"error": "This account has been deactivated"}, 403)
+    return doctor, None
+
+
+def _day_payload(doctor, day, now) -> dict:
+    appointments = AppointmentRepository.get_doctor_day(doctor.id, day)
+    return {
+        "date": day.isoformat(),
+        "doctor": {
+            "name": doctor.user.name,
+            "designation": doctor.designation,
+            "specialization": doctor.specialization,
+        },
+        "appointments": [
+            {
+                "appointment_id": appt.id,
+                "start_time": appt.slot.start_time.strftime("%H:%M"),
+                "end_time": appt.slot.end_time.strftime("%H:%M"),
+                "patient_name": appt.patient.name,
+                "status": effective_status(appt, now),
+            }
+            for appt in appointments
+        ],
+    }
 
 
 class DoctorController:
     @staticmethod
-    def get_dashboard():
-        return {"message": "Welcome Doctor"}, 200
+    def get_today_schedule(user_id: int):
+        doctor, error = _active_doctor(user_id)
+        if error:
+            return error
+        now = clinic_now()
+        # the clinic's local calendar day, not the server's or UTC
+        return {"data": _day_payload(doctor, now.date(), now)}, 200
 
     @staticmethod
-    def get_profile(user_id: int):
-        user = UserRepository.get_by_id(user_id)
-        if not user:
-            return {"error": "User not found"}, 404
+    def get_schedule(user_id: int, date_str: str | None = None):
+        """One day's appointments (default: today), plus per-day booking counts for the
+        whole window today..today+SCHEDULE_HORIZON_DAYS so the UI can mark busy days."""
+        doctor, error = _active_doctor(user_id)
+        if error:
+            return error
 
-        doctor = DoctorRepository.get_by_user_id(user_id)
-
-        return {
-            "id": user.id,
-            "name": user.name,
-            "email": user.email,
-            "designation": doctor.designation if doctor else None,
-            "specialization": doctor.specialization if doctor else None
-        }, 200
-
-    @staticmethod
-    def update_profile(user_id: int, designation: str = None, specialization: str = None):
-        fields = {}
-        for field, value, choices, label in (
-            ("designation", designation, DESIGNATIONS, "designation"),
-            ("specialization", specialization, SPECIALIZATIONS, "specialization"),
-        ):
-            try:
-                parse_choice(value, field, choices, label=label)
-            except ValidationError as err:
-                fields.update(err.fields)
-        if fields:
-            raise ValidationError("Please fix the highlighted fields", fields)
-        designation, specialization = designation.strip(), specialization.strip()
-
-        doctor = DoctorRepository.create_or_update(
-            user_id=user_id,
-            designation=designation,
-            specialization=specialization
-        )
-        return {
-            "message": "Profile updated successfully",
-            "designation": doctor.designation,
-            "specialization": doctor.specialization
-        }, 200
-
-    @staticmethod
-    def delete_account(user_id: int):
-        """Soft-deactivate: hide the doctor, block future slots, cancel future bookings.
-        The user row, past slots and all appointment history are kept."""
-        cancelled_ids = []
-        try:
-            # Lock order: doctor -> slots -> appointments (same as SlotController).
-            doctor = DoctorRepository.get_by_user_id_for_update(user_id)
-            if not doctor:
-                return {"error": "Doctor profile not found"}, 404
-            if not doctor.is_active:
-                return {"error": "Account is already deactivated"}, 409
-
-            future_slots = [
-                s for s in AvailabilityRepository.get_from_date_for_update(doctor.id, clinic_today())
-                if is_slot_in_future(s)
-            ]
-            active_appts = AppointmentRepository.get_active_by_slot_ids_for_update(
-                [s.id for s in future_slots]
+        now = clinic_now()
+        today = now.date()
+        last = today + timedelta(days=SCHEDULE_HORIZON_DAYS)
+        day = parse_date(date_str, "date") if date_str else today
+        if not today <= day <= last:
+            raise ValidationError(
+                "Invalid date",
+                {"date": f"Must be between today and {SCHEDULE_HORIZON_DAYS} days ahead"},
             )
 
-            for appt in active_appts:
-                AppointmentRepository.cancel(appt, cancelled_by="doctor")
-                cancelled_ids.append(appt.id)
-
-            for slot in future_slots:
-                if slot.status != "blocked":
-                    AvailabilityRepository.mark_as_blocked(slot)
-
-            DoctorRepository.deactivate(doctor)
-            AppointmentRepository.commit()
-        except Exception:
-            AppointmentRepository.rollback()
-            current_app.logger.exception("Doctor deactivation failed for user %s", user_id)
-            return {"error": "Failed to delete account, please try again"}, 500
-
-        # Tell each affected patient on WhatsApp (never blocks; failures are flagged per appointment).
-        for appt_id in cancelled_ids:
-            notify_patient(appt_id, "cancellation")
-
-        return {
-            "message": "Account deleted successfully",
-            "cancelled_appointments": len(cancelled_ids),
-        }, 200
+        counts = AppointmentRepository.count_doctor_days(doctor.id, today, last)
+        data = _day_payload(doctor, day, now)
+        data["today"] = today.isoformat()
+        data["days"] = [
+            {"date": d.isoformat(), "count": counts.get(d, 0)}
+            for d in (today + timedelta(days=i) for i in range(SCHEDULE_HORIZON_DAYS + 1))
+        ]
+        return {"data": data}, 200

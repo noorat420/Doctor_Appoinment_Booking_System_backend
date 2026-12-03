@@ -1,4 +1,4 @@
-from tests.conftest import TEST_INVITE_CODE, TEST_PASSWORD
+from tests.conftest import TEST_PASSWORD
 
 
 def test_health(client):
@@ -24,11 +24,11 @@ def test_register_duplicate_email_conflicts(client, make_patient):
     assert res.status_code == 409
 
 
-def test_register_doctor_requires_valid_invite(client):
-    base = {"name": "Dr Bob", "email": "bob@example.com", "password": TEST_PASSWORD, "role": "doctor"}
-    assert client.post("/auth/register", json={**base, "invitation_code": "wrong"}).status_code == 403
-    assert client.post("/auth/register", json={**base, "invitation_code": TEST_INVITE_CODE}).status_code == 201
-
+def test_doctors_and_managers_cannot_self_register(client):
+    base = {"name": "Dr Bob", "email": "bob@example.com", "password": TEST_PASSWORD, "phone": "9876543210"}
+    for role in ("doctor", "manager"):
+        assert client.post("/auth/register", json={**base, "role": role}).status_code == 403
+    assert client.post("/auth/register/doctor", json=base).status_code == 404
 
 def test_login_returns_token_with_role(client, make_patient):
     user = make_patient(email="login@example.com")
@@ -50,6 +50,6 @@ def test_login_wrong_password_rejected(client, make_patient):
 
 def test_fixtures_auth_header(client, make_doctor, auth_header):
     user, _ = make_doctor()
-    res = client.get("/doctor/profile", headers=auth_header(user))
+    res = client.get("/doctor/schedule/today", headers=auth_header(user))
     assert res.status_code == 200
-    assert res.get_json()["specialization"] == "General Practitioner"
+    assert res.get_json()["data"]["doctor"]["specialization"] == "General Practitioner"

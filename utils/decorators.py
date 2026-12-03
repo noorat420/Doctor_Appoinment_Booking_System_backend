@@ -3,7 +3,7 @@ from functools import wraps
 from flask import jsonify
 from flask_jwt_extended import get_jwt, get_jwt_identity, verify_jwt_in_request
 
-VALID_ROLES = ("patient", "doctor")
+VALID_ROLES = ("patient", "doctor", "manager")
 
 
 def roles_required(*roles: str):
@@ -24,6 +24,13 @@ def roles_required(*roles: str):
             return fn(*args, **kwargs)
         return decorator
     return wrapper
+
+
+# One guard per role. A route takes exactly one of these, or roles_required(...) when it is
+# genuinely shared (only /auth/me).
+require_patient = roles_required("patient")
+require_doctor = roles_required("doctor")
+require_manager = roles_required("manager")
 
 
 def current_user_id() -> int:

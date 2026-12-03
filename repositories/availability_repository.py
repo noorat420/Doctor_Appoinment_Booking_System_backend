@@ -4,7 +4,7 @@ from datetime import date, time
 from sqlalchemy import and_, or_
 
 from extensions import db
-from models.appointment import Appointment
+from models.appointment import SCHEDULED, Appointment
 from models.availability import AvailabilitySlot
 from models.user import User
 
@@ -70,11 +70,11 @@ class AvailabilityRepository:
 
     @staticmethod
     def get_in_range_with_patient(doctor_id: int, from_date: date, to_date: date):
-        """[(slot, patient_name | None)] — patient of the active booking, if any."""
+        """[(slot, patient_name | None)] â€” patient of the active booking, if any."""
         return (
             db.session.query(AvailabilitySlot, User.name)
             .outerjoin(Appointment, and_(Appointment.slot_id == AvailabilitySlot.id,
-                                         Appointment.status == "booked"))
+                                         Appointment.status == SCHEDULED))
             .outerjoin(User, User.id == Appointment.patient_id)
             .filter(AvailabilitySlot.doctor_id == doctor_id,
                     AvailabilitySlot.date >= from_date,
@@ -108,14 +108,9 @@ class AvailabilityRepository:
 
     @staticmethod
     def create(doctor_id: int, slot_date: date, start_time: time, end_time: time) -> AvailabilitySlot:
-        slot = AvailabilitySlot(
-            doctor_id=doctor_id,
-            date=slot_date,
-            start_time=start_time,
-            end_time=end_time,
-            status="available",
-            is_booked=False,
-        )
+        """Single slot, committed (seed data / tests; the API only creates slots in bulk)."""
+        slot = AvailabilitySlot(doctor_id=doctor_id, date=slot_date, start_time=start_time,
+                                end_time=end_time, status="available", is_booked=False)
         db.session.add(slot)
         db.session.commit()
         return slot

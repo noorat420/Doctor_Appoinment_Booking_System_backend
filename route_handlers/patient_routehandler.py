@@ -49,7 +49,10 @@ class PatientController:
         doctor = DoctorRepository.get_active_by_id(doctor_id)
         if not doctor:
             return {"error": "Doctor not found"}, 404
-        return {"data": _doctor_summary(doctor)}, 200
+        data = _doctor_summary(doctor)
+        data["qualifications"] = doctor.qualifications
+        data["about"] = doctor.about
+        return {"data": data}, 200
 
     @staticmethod
     def get_doctor_availability(doctor_id: int, from_str: str | None = None, to_str: str | None = None):
