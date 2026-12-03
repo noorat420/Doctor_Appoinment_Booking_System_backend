@@ -13,6 +13,15 @@ REQUIRED_IN_PRODUCTION = {
 }
 
 
+def database_url() -> str:
+    """DATABASE_URL (e.g. Neon's postgresql://…?sslmode=require), else local SQLite.
+    Accepts the legacy postgres:// scheme, which SQLAlchemy 2 rejects."""
+    url = (os.getenv("DATABASE_URL") or "").strip() or "sqlite:///local.db"
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    return url
+
+
 def is_production() -> bool:
     """Render sets RENDER=true automatically; FLASK_ENV/APP_ENV allow explicit opt-in."""
     return (
@@ -27,7 +36,7 @@ class Config:
     JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", DEV_JWT_SECRET_KEY)
     JWT_ACCESS_TOKEN_EXPIRES = timedelta(hours=int(os.getenv("JWT_ACCESS_TOKEN_HOURS", "8")))
 
-    SQLALCHEMY_DATABASE_URI = os.getenv("DATABASE_URL", "sqlite:///local.db")
+    SQLALCHEMY_DATABASE_URI = database_url()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     # Neon closes idle connections; check before use and recycle periodically.
     SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True, "pool_recycle": 300}
